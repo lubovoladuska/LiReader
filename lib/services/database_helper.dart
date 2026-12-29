@@ -596,6 +596,20 @@ class DatabaseHelper {
     await db.insert('reading_sessions', session.toMap());
   }
 
+  Future<int> getTodayReadingSeconds() async {
+    final db = await database;
+    final now = DateTime.now();
+    final todayStr = _formatDateYmd(DateTime.utc(now.year, now.month, now.day));
+    final res = await db.rawQuery(
+      'SELECT SUM(durationSeconds) as total FROM reading_sessions WHERE date = ?',
+      [todayStr],
+    );
+    if (res.isNotEmpty && res.first['total'] != null) {
+      return (res.first['total'] as num).toInt();
+    }
+    return 0;
+  }
+
   Future<void> clearReadingStats() async {
     final db = await database;
     await db.transaction((txn) async {

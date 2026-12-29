@@ -298,8 +298,18 @@ class _HomeScreenState extends State<HomeScreen> {
                           ),
                         ],
                         const SizedBox(width: 8),
-                        // Add Book button (icon-only on small screens, full button on desktop/tablet)
-
+                        // Folder scan import button
+                        IconButton(
+                          tooltip: 'Импорт из папки',
+                          style: IconButton.styleFrom(
+                            backgroundColor: isDark ? AppTheme.darkSurface : const Color(0xFFF2ECEE),
+                            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                          ),
+                          icon: const Icon(Icons.create_new_folder_outlined, size: 20, color: AppTheme.primaryPinkDark),
+                          onPressed: () => _handleFolderScan(context, library),
+                        ),
+                        const SizedBox(width: 6),
+                        // Add Book(s) button (multi-select)
                         if (isDesktop)
                           FilledButton.icon(
                             style: FilledButton.styleFrom(
@@ -308,16 +318,8 @@ class _HomeScreenState extends State<HomeScreen> {
                               padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
                             ),
                             icon: const Icon(Icons.add_rounded, size: 20),
-                            label: const Text('Добавить книгу'),
-                            onPressed: () async {
-                              final newBook = await library.pickAndAddBook();
-                              if (newBook != null && context.mounted) {
-                                Navigator.push(
-                                  context,
-                                  MaterialPageRoute(builder: (_) => ReaderScreen(book: newBook)),
-                                );
-                              }
-                            },
+                            label: const Text('Добавить книги'),
+                            onPressed: () => _handleAddBooks(context, library),
                           )
                         else
                           FilledButton.icon(
@@ -328,15 +330,7 @@ class _HomeScreenState extends State<HomeScreen> {
                             ),
                             icon: const Icon(Icons.add_rounded, size: 18),
                             label: const Text('Добавить', style: TextStyle(fontSize: 13)),
-                            onPressed: () async {
-                              final newBook = await library.pickAndAddBook();
-                              if (newBook != null && context.mounted) {
-                                Navigator.push(
-                                  context,
-                                  MaterialPageRoute(builder: (_) => ReaderScreen(book: newBook)),
-                                );
-                              }
-                            },
+                            onPressed: () => _handleAddBooks(context, library),
                           ),
                       ],
                     ),
@@ -514,6 +508,10 @@ class _HomeScreenState extends State<HomeScreen> {
                   ),
                 ),
                 const SizedBox(height: 6),
+
+                // Daily Reading Goal Banner
+                if (library.dailyGoalMinutes > 0)
+                  _buildDailyGoalBanner(context, library, isDark),
 
                 // Grid of books
                 Expanded(
@@ -1039,6 +1037,23 @@ class _HomeScreenState extends State<HomeScreen> {
               },
             ),
             ListTile(
+              leading: const Icon(Icons.image_outlined, color: AppTheme.primaryPinkDark),
+              title: const Text('Сменить обложку...'),
+              onTap: () async {
+                Navigator.pop(ctx);
+                final ok = await context.read<LibraryProvider>().pickAndSetBookCover(book.id);
+                if (context.mounted && ok) {
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    const SnackBar(
+                      content: Text('Обложка книги обновлена!'),
+                      backgroundColor: Colors.green,
+                      duration: Duration(milliseconds: 1200),
+                    ),
+                  );
+                }
+              },
+            ),
+            ListTile(
               leading: const Icon(Icons.folder_open_rounded, color: AppTheme.primaryPinkDark),
               title: const Text('Переместить на полку...'),
               onTap: () {
@@ -1161,6 +1176,172 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
+
+  Future<void> _handleAddBooks(BuildContext context, LibraryProvider library) async {
+    final added = await library.pickAndAddBooks();
+    if (!context.mounted || added.isEmpty) return;
+    if (added.length == 1) {
+      Navigator.push(
+        context,
+        MaterialPageRoute(builder: (_) => ReaderScreen(book: added.first)),
+      ).then((_) => library.loadLibrary());
+    } else {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('Добавлено книг: ${added.length}'),
+          behavior: SnackBarBehavior.floating,
+          backgroundColor: Colors.green.shade700,
+        ),
+      );
+    }
+  }
+
+  Future<void> _handleFolderScan(BuildContext context, LibraryProvider library) async {
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(
+        content: Text('Сканирование папки с книгами...'),
+        duration: Duration(seconds: 2),
+        behavior: SnackBarBehavior.floating,
+      ),
+    );
+    final res = await library.scanFolderAndImport();
+    if (!context.mounted || res == null) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          res.added > 0
+              ? 'Найдено и добавлено: ${res.added} (пропущено: ${res.skipped})'
+              : 'Новых книг не найдено (пропущено: ${res.skipped})',
+        ),
+        behavior: SnackBarBehavior.floating,
+        backgroundColor: res.added > 0 ? Colors.green.shade700 : null,
+      ),
+    );
+  }
+
+  void _showDailyGoalDialog(BuildContext context, LibraryProvider library) {
+    const presets = [15, 20, 30, 45, 60, 90];
+    showDialog(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
+        title: const Row(
+          children: [
+            Icon(Icons.track_changes_rounded, color: AppTheme.primaryPinkDark),
+            SizedBox(width: 8),
+            Text('Дневная цель чтения', style: TextStyle(fontSize: 17, fontWeight: FontWeight.bold)),
+          ],
+        ),
+        content: Wrap(
+          spacing: 8,
+          runSpacing: 8,
+          children: [
+            for (final mins in presets)
+              ChoiceChip(
+                label: Text('$mins мин'),
+                selected: library.dailyGoalMinutes == mins,
+                selectedColor: AppTheme.primaryPinkDark.withValues(alpha: 0.22),
+                onSelected: (_) {
+                  library.setDailyGoalMinutes(mins);
+                  Navigator.pop(ctx);
+                },
+              ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () {
+              library.setDailyGoalMinutes(0);
+              Navigator.pop(ctx);
+            },
+            child: const Text('Скрыть цель', style: TextStyle(color: Colors.grey)),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Закрыть'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildDailyGoalBanner(BuildContext context, LibraryProvider library, bool isDark) {
+    final doneMins = (library.todayReadSeconds / 60).floor();
+    final targetMins = library.dailyGoalMinutes;
+    final progress = library.dailyGoalProgress;
+    final reached = library.isDailyGoalReached;
+
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 4, 16, 4),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(12),
+        onTap: () => _showDailyGoalDialog(context, library),
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+          decoration: BoxDecoration(
+            color: reached
+                ? Colors.green.withValues(alpha: isDark ? 0.16 : 0.1)
+                : (isDark ? AppTheme.darkCard : const Color(0xFFFFF5F7)),
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(
+              color: reached
+                  ? Colors.green.withValues(alpha: 0.45)
+                  : AppTheme.primaryPink.withValues(alpha: isDark ? 0.3 : 0.45),
+              width: 1,
+            ),
+          ),
+          child: Row(
+            children: [
+              Text(reached ? '🎉' : '🎯', style: const TextStyle(fontSize: 18)),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        Text(
+                          reached
+                              ? 'Дневная цель выполнена! ($doneMins / $targetMins мин)'
+                              : 'Цель на сегодня: $doneMins / $targetMins мин',
+                          style: TextStyle(
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w700,
+                            color: reached ? Colors.green.shade700 : null,
+                          ),
+                        ),
+                        Text(
+                          '${(progress * 100).round()}%',
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.bold,
+                            color: reached ? Colors.green.shade700 : AppTheme.primaryPinkDark,
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 6),
+                    ClipRRect(
+                      borderRadius: BorderRadius.circular(4),
+                      child: LinearProgressIndicator(
+                        value: progress,
+                        minHeight: 5,
+                        backgroundColor: isDark ? Colors.white12 : Colors.black.withValues(alpha: 0.08),
+                        valueColor: AlwaysStoppedAnimation(
+                          reached ? Colors.green : AppTheme.primaryPinkDark,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
 
   Widget _buildFormatChip({
     required BuildContext context,

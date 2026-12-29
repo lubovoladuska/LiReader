@@ -1,5 +1,7 @@
 import 'package:flutter/material.dart';
+import 'package:provider/provider.dart';
 import '../models/reading_session.dart';
+import '../providers/library_provider.dart';
 import '../services/database_helper.dart';
 import '../theme/app_theme.dart';
 
@@ -133,6 +135,10 @@ class _ReadingStatsScreenState extends State<ReadingStatsScreen> {
 
                   // Streak Card
                   _buildStreakCard(isDark),
+                  const SizedBox(height: 12),
+
+                  // Daily Reading Goal Card
+                  _buildDailyGoalRow(context, isDark),
                   const SizedBox(height: 16),
 
                   // KPI 2x2 Grid
@@ -210,6 +216,102 @@ class _ReadingStatsScreenState extends State<ReadingStatsScreen> {
             ),
           );
         }).toList(),
+      ),
+    );
+  }
+
+  Widget _buildDailyGoalRow(BuildContext context, bool isDark) {
+    final library = context.watch<LibraryProvider>();
+    final goalMins = library.dailyGoalMinutes;
+    final doneMins = (library.todayReadSeconds / 60).floor();
+    final progress = library.dailyGoalProgress;
+    final reached = library.isDailyGoalReached;
+
+    return InkWell(
+      borderRadius: BorderRadius.circular(14),
+      onTap: () {
+        const presets = [15, 20, 30, 45, 60, 90];
+        showDialog(
+          context: context,
+          builder: (ctx) => AlertDialog(
+            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
+            title: const Text('Дневная цель чтения', style: TextStyle(fontSize: 17, fontWeight: FontWeight.bold)),
+            content: Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: presets.map((mins) => ChoiceChip(
+                label: Text('$mins мин'),
+                selected: goalMins == mins,
+                selectedColor: AppTheme.primaryPinkDark.withValues(alpha: 0.22),
+                onSelected: (_) {
+                  library.setDailyGoalMinutes(mins);
+                  Navigator.pop(ctx);
+                },
+              )).toList(),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () {
+                  library.setDailyGoalMinutes(0);
+                  Navigator.pop(ctx);
+                },
+                child: const Text('Отключить', style: TextStyle(color: Colors.grey)),
+              ),
+              TextButton(
+                onPressed: () => Navigator.pop(ctx),
+                child: const Text('Закрыть'),
+              ),
+            ],
+          ),
+        );
+      },
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+        decoration: BoxDecoration(
+          color: isDark ? AppTheme.darkCard : Colors.white,
+          borderRadius: BorderRadius.circular(14),
+          border: Border.all(
+            color: isDark ? AppTheme.darkDivider : const Color(0xFFECE5E7),
+          ),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                Text(
+                  goalMins > 0
+                      ? (reached
+                          ? '🎉 Дневная цель выполнена: $doneMins / $goalMins мин'
+                          : '🎯 Дневная цель: $doneMins / $goalMins мин')
+                      : '🎯 Настроить дневную цель чтения',
+                  style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w700),
+                ),
+                Text(
+                  goalMins > 0 ? '${(progress * 100).round()}%' : 'Изменить',
+                  style: TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.bold,
+                    color: reached ? Colors.green : AppTheme.primaryPinkDark,
+                  ),
+                ),
+              ],
+            ),
+            if (goalMins > 0) ...[
+              const SizedBox(height: 8),
+              ClipRRect(
+                borderRadius: BorderRadius.circular(4),
+                child: LinearProgressIndicator(
+                  value: progress,
+                  minHeight: 6,
+                  backgroundColor: isDark ? Colors.white12 : Colors.black.withValues(alpha: 0.08),
+                  valueColor: AlwaysStoppedAnimation(reached ? Colors.green : AppTheme.primaryPinkDark),
+                ),
+              ),
+            ],
+          ],
+        ),
       ),
     );
   }

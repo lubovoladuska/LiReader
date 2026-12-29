@@ -1,6 +1,8 @@
 import 'dart:io';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
+import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
 import 'package:uuid/uuid.dart';
 import '../models/book_item.dart';
 import '../services/book_parser_service.dart';
@@ -42,6 +44,10 @@ class LibraryProvider extends ChangeNotifier {
   BookFormat? _selectedFormat;
   LibraryViewMode _viewMode = LibraryViewMode.grid;
   LibrarySortBy _sortBy = LibrarySortBy.lastRead;
+  int _dailyGoalMinutes = 30;
+  int _todayReadSeconds = 0;
+
+  static const String _dailyGoalSettingKey = 'daily_reading_goal_minutes';
 
   List<BookItem> get allBooks => _books;
   List<ShelfItem> get shelves => _shelves;
@@ -52,6 +58,12 @@ class LibraryProvider extends ChangeNotifier {
   BookFormat? get selectedFormat => _selectedFormat;
   LibraryViewMode get viewMode => _viewMode;
   LibrarySortBy get sortBy => _sortBy;
+  int get dailyGoalMinutes => _dailyGoalMinutes;
+  int get todayReadSeconds => _todayReadSeconds;
+  double get dailyGoalProgress =>
+      _dailyGoalMinutes <= 0 ? 0.0 : (_todayReadSeconds / (_dailyGoalMinutes * 60)).clamp(0.0, 1.0);
+  bool get isDailyGoalReached =>
+      _dailyGoalMinutes > 0 && _todayReadSeconds >= _dailyGoalMinutes * 60;
 
   ShelfItem? get activeShelf {
     if (_selectedShelfId == null) return null;
@@ -115,6 +127,12 @@ class LibraryProvider extends ChangeNotifier {
     try {
       _books = await _dbHelper.getBooks();
       _shelves = await _dbHelper.getShelves();
+      final rawGoal = await _dbHelper.getSetting(_dailyGoalSettingKey);
+      if (rawGoal != null) {
+        final parsed = int.tryParse(rawGoal);
+        if (parsed != null) _dailyGoalMinutes = parsed.clamp(0, 300);
+      }
+      _todayReadSeconds = await _dbHelper.getTodayReadingSeconds();
 
       // Auto-heal missing covers for existing books
       _healMissingCovers();
@@ -209,31 +227,161 @@ class LibraryProvider extends ChangeNotifier {
     notifyListeners();
   }
 
+  Future<void> setDailyGoalMinutes(int minutes) async {
+    _dailyGoalMinutes = minutes.clamp(0, 300);
+    await _dbHelper.saveSetting(_dailyGoalSettingKey, _dailyGoalMinutes.toString());
+    notifyListeners();
+  }
 
-  Future<BookItem?> pickAndAddBook() async {
+  Future<void> refreshTodayReadingSeconds() async {
+    try {
+      _todayReadSeconds = await _dbHelper.getTodayReadingSeconds();
+      notifyListeners();
+    } catch (_) {}
+  }
+
+  Future<List<BookItem>> pickAndAddBooks() async {
+    final added = <BookItem>[];
     try {
       final result = await FilePicker.platform.pickFiles(
         type: FileType.custom,
         allowedExtensions: ['epub', 'pdf', 'fb2', 'zip', 'txt', 'md', 'cbz', 'cbr'],
-        allowMultiple: false,
+        allowMultiple: true,
       );
 
       if (result != null && result.files.isNotEmpty) {
-        final filePath = result.files.first.path;
-        if (filePath != null) {
-          final newBook = await BookParserService.createBookItemFromFile(filePath);
+        final existingNames = _books.map((b) => p.basename(b.filePath).toLowerCase()).toSet();
+        for (final picked in result.files) {
+          final filePath = picked.path;
+          if (filePath == null) continue;
+          final baseName = p.basename(filePath).toLowerCase();
+          if (existingNames.contains(baseName) && result.files.length > 1) {
+            continue;
+          }
+          try {
+            final newBook = await BookParserService.createBookItemFromFile(filePath);
+            final bookWithShelf = newBook.copyWith(
+              shelfId: _activeFilter == LibraryFilter.shelf ? _selectedShelfId : null,
+            );
+            await _dbHelper.insertBook(bookWithShelf);
+            existingNames.add(baseName);
+            added.add(bookWithShelf);
+          } catch (e) {
+            debugPrint('Error importing $filePath: $e');
+          }
+        }
+        if (added.isNotEmpty) {
+          await loadLibrary();
+        }
+      }
+    } catch (e) {
+      debugPrint('Error picking books: $e');
+    }
+    return added;
+  }
+
+  Future<BookItem?> pickAndAddBook() async {
+    final added = await pickAndAddBooks();
+    return added.isNotEmpty ? added.first : null;
+  }
+
+  Future<({int added, int skipped})?> scanFolderAndImport() async {
+    try {
+      final dirPath = await FilePicker.platform.getDirectoryPath(
+        dialogTitle: 'Выберите папку с книгами',
+      );
+      if (dirPath == null || dirPath.isEmpty) return null;
+
+      final rootDir = Directory(dirPath);
+      if (!await rootDir.exists()) return (added: 0, skipped: 0);
+
+      const allowedExts = {'.epub', '.fb2', '.pdf', '.txt', '.md', '.cbz', '.cbr'};
+      final existingNames = _books.map((b) => p.basename(b.filePath).toLowerCase()).toSet();
+
+      final candidates = <File>[];
+      await for (final entity in rootDir.list(recursive: true, followLinks: false)) {
+        if (entity is! File) continue;
+        // Skip hidden dot-files / dot-folders
+        final parts = p.split(p.relative(entity.path, from: rootDir.path));
+        if (parts.any((part) => part.startsWith('.'))) continue;
+
+        final lowerName = p.basename(entity.path).toLowerCase();
+        final ext = p.extension(lowerName);
+        if (allowedExts.contains(ext) || lowerName.endsWith('.fb2.zip')) {
+          candidates.add(entity);
+        }
+      }
+
+      int addedCount = 0;
+      int skippedCount = 0;
+      const maxPerScan = 100;
+
+      for (final file in candidates) {
+        final baseName = p.basename(file.path).toLowerCase();
+        if (existingNames.contains(baseName) || addedCount >= maxPerScan) {
+          skippedCount++;
+          continue;
+        }
+        try {
+          final newBook = await BookParserService.createBookItemFromFile(file.path);
           final bookWithShelf = newBook.copyWith(
             shelfId: _activeFilter == LibraryFilter.shelf ? _selectedShelfId : null,
           );
           await _dbHelper.insertBook(bookWithShelf);
-          await loadLibrary();
-          return bookWithShelf;
+          existingNames.add(baseName);
+          addedCount++;
+        } catch (e) {
+          debugPrint('Error scanning/importing ${file.path}: $e');
+          skippedCount++;
         }
       }
+
+      if (addedCount > 0) {
+        await loadLibrary();
+      }
+      return (added: addedCount, skipped: skippedCount);
     } catch (e) {
-      debugPrint('Error picking book: $e');
+      debugPrint('Error scanning folder: $e');
+      return (added: 0, skipped: 0);
     }
-    return null;
+  }
+
+  Future<bool> pickAndSetBookCover(String bookId) async {
+    try {
+      final idx = _books.indexWhere((b) => b.id == bookId);
+      if (idx == -1) return false;
+
+      final result = await FilePicker.platform.pickFiles(
+        type: FileType.image,
+        allowMultiple: false,
+      );
+      if (result == null || result.files.isEmpty || result.files.single.path == null) {
+        return false;
+      }
+
+      final sourcePath = result.files.single.path!;
+      final sourceFile = File(sourcePath);
+      if (!await sourceFile.exists()) return false;
+
+      final appDocsDir = await getApplicationDocumentsDirectory();
+      final coversDir = Directory(p.join(appDocsDir.path, 'LiReader', 'covers'));
+      if (!await coversDir.exists()) {
+        await coversDir.create(recursive: true);
+      }
+
+      final ext = p.extension(sourcePath).toLowerCase();
+      final safeExt = ext.isNotEmpty ? ext : '.jpg';
+      final destPath = p.join(coversDir.path, '${bookId}_custom$safeExt');
+      await sourceFile.copy(destPath);
+
+      await _dbHelper.updateBookDetails(bookId, coverPath: destPath);
+      _books[idx] = _books[idx].copyWith(coverPath: destPath);
+      notifyListeners();
+      return true;
+    } catch (e) {
+      debugPrint('Error setting custom cover: $e');
+      return false;
+    }
   }
 
   Future<void> updateProgress(String bookId, int chapter, double scrollProgress) async {

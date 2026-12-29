@@ -1,77 +1,192 @@
 import 'dart:convert';
 import 'dart:io';
+import 'package:archive/archive.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:provider/provider.dart';
+import 'package:share_plus/share_plus.dart';
 import 'package:sqflite/sqflite.dart';
 import '../providers/library_provider.dart';
 import 'database_helper.dart';
 
 class BackupService {
-  /// Exports all books, shelves, highlights, settings, and reading sessions to a JSON file.
-  static Future<void> exportBackup(BuildContext context) async {
-    try {
-      final db = await DatabaseHelper.instance.database;
+  /// Encodes backup JSON payload + cover image bytes into a single ZIP archive.
+  static List<int> encodeZipBackupBytes({
+    required Map<String, dynamic> payload,
+    required Map<String, List<int>> coverFiles,
+  }) {
+    final archive = Archive();
+    final jsonBytes = utf8.encode(const JsonEncoder.withIndent('  ').convert(payload));
+    archive.addFile(ArchiveFile('backup.json', jsonBytes.length, jsonBytes));
 
-      final books = await db.query('books');
-      final shelves = await db.query('shelves');
-      final highlights = await db.query('highlights');
-      final bookmarks = await db.query('bookmarks');
-      final settings = await db.query('settings');
-      final readingSessions = await db.query('reading_sessions');
-      final completedChapters = await db.query('completed_chapters');
-      final vocabulary = await db.query('vocabulary');
+    for (final entry in coverFiles.entries) {
+      final safeName = p.basename(entry.key);
+      if (safeName.isEmpty) continue;
+      final archivePath = 'covers/$safeName';
+      archive.addFile(ArchiveFile(archivePath, entry.value.length, entry.value));
+    }
 
-      final backupData = {
-        'version': 2,
-        'appName': 'LiReader',
-        'exportedAt': DateTime.now().toIso8601String(),
-        'booksCount': books.length,
-        'sessionsCount': readingSessions.length,
-        'vocabularyCount': vocabulary.length,
-        'books': books,
-        'shelves': shelves,
-        'highlights': highlights,
-        'bookmarks': bookmarks,
-        'settings': settings,
-        'reading_sessions': readingSessions,
-        'completed_chapters': completedChapters,
-        'vocabulary': vocabulary,
-      };
+    return ZipEncoder().encode(archive) ?? <int>[];
+  }
 
-      final jsonString = const JsonEncoder.withIndent('  ').convert(backupData);
+  /// Decodes a ZIP backup archive into its JSON payload and extracted cover bytes.
+  static ({Map<String, dynamic> payload, Map<String, List<int>> coverFiles}) decodeZipBackupBytes(
+    List<int> zipBytes,
+  ) {
+    final archive = ZipDecoder().decodeBytes(zipBytes);
+    Map<String, dynamic>? payload;
+    final covers = <String, List<int>>{};
 
-      // Save file to Downloads or fallback to Documents directory on scoped storage
-      String? savedPath;
-      final now = DateTime.now();
-      final timestamp = '${now.year}_${now.month.toString().padLeft(2, '0')}_${now.day.toString().padLeft(2, '0')}_${now.hour.toString().padLeft(2, '0')}${now.minute.toString().padLeft(2, '0')}';
-      final fileName = 'LiReader_Backup_$timestamp.json';
-
-      final candidateDirs = <Directory>[];
-      if (Platform.isAndroid) {
-        candidateDirs.add(Directory('/storage/emulated/0/Download'));
+    for (final file in archive.files) {
+      if (!file.isFile) continue;
+      final norm = file.name.replaceAll(r'\', '/');
+      if (norm == 'backup.json' || norm.endsWith('/backup.json')) {
+        final text = utf8.decode(file.content as List<int>);
+        payload = jsonDecode(text) as Map<String, dynamic>;
+      } else if (norm.startsWith('covers/')) {
+        final name = p.basename(norm);
+        if (name.isNotEmpty) {
+          covers[name] = List<int>.from(file.content as List<int>);
+        }
       }
-      final dlDir = await getDownloadsDirectory();
-      if (dlDir != null) candidateDirs.add(dlDir);
-      candidateDirs.add(await getApplicationDocumentsDirectory());
+    }
 
-      for (final dir in candidateDirs) {
-        try {
-          if (await dir.exists()) {
-            final file = File('${dir.path}/$fileName');
-            await file.writeAsString(jsonString);
-            savedPath = file.path;
-            break;
+    if (payload == null) {
+      throw const FormatException('В архиве не найден файл backup.json');
+    }
+
+    return (payload: payload, coverFiles: covers);
+  }
+
+  static Future<Map<String, dynamic>> _collectDatabasePayload({int version = 3}) async {
+    final db = await DatabaseHelper.instance.database;
+
+    final books = await db.query('books');
+    final shelves = await db.query('shelves');
+    final highlights = await db.query('highlights');
+    final bookmarks = await db.query('bookmarks');
+    final settings = await db.query('settings');
+    final readingSessions = await db.query('reading_sessions');
+    final completedChapters = await db.query('completed_chapters');
+    final vocabulary = await db.query('vocabulary');
+
+    return {
+      'version': version,
+      'appName': 'LiReader',
+      'exportedAt': DateTime.now().toIso8601String(),
+      'booksCount': books.length,
+      'sessionsCount': readingSessions.length,
+      'bookmarksCount': bookmarks.length,
+      'vocabularyCount': vocabulary.length,
+      'books': books.map((m) => Map<String, dynamic>.from(m)).toList(),
+      'shelves': shelves,
+      'highlights': highlights,
+      'bookmarks': bookmarks,
+      'settings': settings,
+      'reading_sessions': readingSessions,
+      'completed_chapters': completedChapters,
+      'vocabulary': vocabulary,
+    };
+  }
+
+  static Future<String?> _writeBackupFile(String fileName, {String? textContent, List<int>? bytes}) async {
+    final candidateDirs = <Directory>[];
+    if (Platform.isAndroid) {
+      candidateDirs.add(Directory('/storage/emulated/0/Download'));
+    }
+    final dlDir = await getDownloadsDirectory();
+    if (dlDir != null) candidateDirs.add(dlDir);
+    candidateDirs.add(await getApplicationDocumentsDirectory());
+
+    for (final dir in candidateDirs) {
+      try {
+        if (await dir.exists()) {
+          final file = File(p.join(dir.path, fileName));
+          if (bytes != null) {
+            await file.writeAsBytes(bytes);
+          } else if (textContent != null) {
+            await file.writeAsString(textContent);
           }
-        } catch (e) {
-          debugPrint('Backup write candidate failed (${dir.path}): $e');
+          return file.path;
+        }
+      } catch (e) {
+        debugPrint('Backup write candidate failed (${dir.path}): $e');
+      }
+    }
+    return null;
+  }
+
+  static String _timestamp() {
+    final now = DateTime.now();
+    return '${now.year}_${now.month.toString().padLeft(2, '0')}_${now.day.toString().padLeft(2, '0')}_${now.hour.toString().padLeft(2, '0')}${now.minute.toString().padLeft(2, '0')}';
+  }
+
+  /// Exports a full ZIP backup including all DB tables (vocabulary, bookmarks, stats) and cover images.
+  static Future<void> exportZipBackup(BuildContext context) async {
+    try {
+      final payload = await _collectDatabasePayload(version: 3);
+      final coverFiles = <String, List<int>>{};
+
+      final books = payload['books'] as List<Map<String, dynamic>>;
+      for (final book in books) {
+        final coverPath = book['coverPath'] as String?;
+        if (coverPath != null && coverPath.isNotEmpty) {
+          final f = File(coverPath);
+          if (await f.exists()) {
+            try {
+              final bytes = await f.readAsBytes();
+              final name = p.basename(coverPath);
+              coverFiles[name] = bytes;
+              book['coverFileName'] = name;
+            } catch (_) {}
+          }
         }
       }
 
+      final zipBytes = encodeZipBackupBytes(payload: payload, coverFiles: coverFiles);
+      final fileName = 'LiReader_FullBackup_${_timestamp()}.zip';
+      final savedPath = await _writeBackupFile(fileName, bytes: zipBytes);
+
       if (context.mounted) {
-        _showExportSuccessDialog(context, jsonString, savedPath, books.length, readingSessions.length);
+        _showZipExportSuccessDialog(
+          context,
+          savedPath: savedPath,
+          booksCount: books.length,
+          coversCount: coverFiles.length,
+          vocabularyCount: (payload['vocabularyCount'] as int?) ?? 0,
+        );
+      }
+    } catch (e) {
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Ошибка создания ZIP-архива: $e'),
+            backgroundColor: Colors.redAccent,
+          ),
+        );
+      }
+    }
+  }
+
+  /// Exports all books, shelves, highlights, bookmarks, settings, vocabulary, and reading sessions to a JSON file.
+  static Future<void> exportBackup(BuildContext context) async {
+    try {
+      final backupData = await _collectDatabasePayload(version: 2);
+      final jsonString = const JsonEncoder.withIndent('  ').convert(backupData);
+      final fileName = 'LiReader_Backup_${_timestamp()}.json';
+      final savedPath = await _writeBackupFile(fileName, textContent: jsonString);
+
+      if (context.mounted) {
+        _showExportSuccessDialog(
+          context,
+          jsonString,
+          savedPath,
+          (backupData['booksCount'] as int?) ?? 0,
+          (backupData['sessionsCount'] as int?) ?? 0,
+        );
       }
     } catch (e) {
       if (context.mounted) {
@@ -85,12 +200,12 @@ class BackupService {
     }
   }
 
-  /// Imports books, shelves, highlights, settings, and reading sessions from JSON.
+  /// Imports a full `.zip` archive (with covers) or a lightweight `.json` backup.
   static Future<void> importBackup(BuildContext context) async {
     try {
       final result = await FilePicker.platform.pickFiles(
         type: FileType.custom,
-        allowedExtensions: ['json'],
+        allowedExtensions: ['zip', 'json'],
         allowMultiple: false,
       );
 
@@ -99,9 +214,47 @@ class BackupService {
       }
 
       final file = File(result.files.single.path!);
-      final content = await file.readAsString();
-      if (context.mounted) {
-        await restoreFromJson(context, content);
+      final ext = p.extension(file.path).toLowerCase();
+
+      if (ext == '.zip') {
+        final zipBytes = await file.readAsBytes();
+        final decoded = decodeZipBackupBytes(zipBytes);
+        final payload = decoded.payload;
+
+        if (decoded.coverFiles.isNotEmpty) {
+          final appDocsDir = await getApplicationDocumentsDirectory();
+          final coversDir = Directory(p.join(appDocsDir.path, 'LiReader', 'covers'));
+          if (!await coversDir.exists()) {
+            await coversDir.create(recursive: true);
+          }
+
+          final restoredPaths = <String, String>{};
+          for (final entry in decoded.coverFiles.entries) {
+            final destPath = p.join(coversDir.path, entry.key);
+            await File(destPath).writeAsBytes(entry.value);
+            restoredPaths[entry.key] = destPath;
+          }
+
+          if (payload['books'] is List) {
+            for (final item in payload['books']) {
+              if (item is Map<String, dynamic>) {
+                final coverName = item.remove('coverFileName') as String?;
+                if (coverName != null && restoredPaths.containsKey(coverName)) {
+                  item['coverPath'] = restoredPaths[coverName];
+                }
+              }
+            }
+          }
+        }
+
+        if (context.mounted) {
+          await restoreFromMap(context, payload);
+        }
+      } else {
+        final content = await file.readAsString();
+        if (context.mounted) {
+          await restoreFromJson(context, content);
+        }
       }
     } catch (e) {
       if (context.mounted) {
@@ -119,11 +272,28 @@ class BackupService {
   static Future<void> restoreFromJson(BuildContext context, String jsonString) async {
     try {
       final data = jsonDecode(jsonString) as Map<String, dynamic>;
+      await restoreFromMap(context, data);
+    } catch (e) {
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Неверный формат резервной копии: $e'),
+            backgroundColor: Colors.redAccent,
+          ),
+        );
+      }
+    }
+  }
+
+  /// Restores all backup tables atomically from a decoded map.
+  static Future<void> restoreFromMap(BuildContext context, Map<String, dynamic> data) async {
+    try {
       final db = await DatabaseHelper.instance.database;
 
       int booksCount = 0;
       int shelvesCount = 0;
       int highlightsCount = 0;
+      int bookmarksCount = 0;
       int sessionsCount = 0;
       int vocabularyCount = 0;
 
@@ -145,8 +315,9 @@ class BackupService {
         if (data['books'] is List) {
           for (final item in data['books']) {
             if (item is Map<String, dynamic>) {
-              await txn.insert('books', item, conflictAlgorithm: ConflictAlgorithm.replace);
-              final id = item['id'] as String?;
+              final clean = Map<String, dynamic>.from(item)..remove('coverFileName');
+              await txn.insert('books', clean, conflictAlgorithm: ConflictAlgorithm.replace);
+              final id = clean['id'] as String?;
               if (id != null) validBookIds.add(id);
               booksCount++;
             }
@@ -173,6 +344,7 @@ class BackupService {
               final bId = item['bookId'] as String?;
               if (bId != null && validBookIds.contains(bId)) {
                 await txn.insert('bookmarks', item, conflictAlgorithm: ConflictAlgorithm.replace);
+                bookmarksCount++;
               }
             }
           }
@@ -217,7 +389,6 @@ class BackupService {
         }
       });
 
-      // Reload LibraryProvider
       if (context.mounted) {
         final library = context.read<LibraryProvider>();
         await library.loadLibrary();
@@ -238,6 +409,7 @@ class BackupService {
                 'Успешно импортировано:\n'
                 '• Книг: $booksCount\n'
                 '• Полок: $shelvesCount\n'
+                '• Закладок: $bookmarksCount\n'
                 '• Сессий статистики: $sessionsCount\n'
                 '• Заметок: $highlightsCount\n'
                 '• Слов словаря: $vocabularyCount',
@@ -263,6 +435,68 @@ class BackupService {
         );
       }
     }
+  }
+
+  static void _showZipExportSuccessDialog(
+    BuildContext context, {
+    required String? savedPath,
+    required int booksCount,
+    required int coversCount,
+    required int vocabularyCount,
+  }) {
+    showDialog(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(24)),
+        title: const Row(
+          children: [
+            Icon(Icons.folder_zip_rounded, color: Colors.green, size: 28),
+            SizedBox(width: 10),
+            Expanded(child: Text('Полный ZIP-архив готов!', style: TextStyle(fontSize: 17, fontWeight: FontWeight.bold))),
+          ],
+        ),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              'Сохранено книг: $booksCount • обложек: $coversCount • слов: $vocabularyCount.',
+              style: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600),
+            ),
+            if (savedPath != null) ...[
+              const SizedBox(height: 10),
+              const Text('Файл сохранён по пути:', style: TextStyle(fontSize: 12, color: Colors.grey)),
+              const SizedBox(height: 4),
+              Container(
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  color: Colors.black.withValues(alpha: 0.05),
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: SelectableText(
+                  savedPath,
+                  style: const TextStyle(fontSize: 11, fontFamily: 'monospace'),
+                ),
+              ),
+            ],
+          ],
+        ),
+        actions: [
+          if (savedPath != null)
+            OutlinedButton.icon(
+              icon: const Icon(Icons.share_rounded, size: 17),
+              label: const Text('Поделиться (.zip)'),
+              onPressed: () {
+                Share.shareXFiles([XFile(savedPath)], subject: 'LiReader Full Backup');
+              },
+            ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Готово'),
+          ),
+        ],
+      ),
+    );
   }
 
   static void _showExportSuccessDialog(
@@ -309,33 +543,28 @@ class BackupService {
               const SizedBox(height: 12),
             ],
             const Text(
-              'Для 100% надежности вы также можете скопировать весь текст резервной копии в буфер обмена:',
+              'Вы также можете скопировать JSON-строку в буфер обмена и сохранить её в «Избранное» в Telegram.',
               style: TextStyle(fontSize: 12, color: Colors.grey),
-            ),
-            const SizedBox(height: 8),
-            SizedBox(
-              width: double.infinity,
-              child: OutlinedButton.icon(
-                icon: const Icon(Icons.copy_rounded, size: 18),
-                label: const Text('Скопировать JSON в буфер'),
-                onPressed: () {
-                  Clipboard.setData(ClipboardData(text: jsonString));
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    const SnackBar(
-                      content: Text('Резервная копия скопирована в буфер обмена!'),
-                      behavior: SnackBarBehavior.floating,
-                      duration: Duration(milliseconds: 1500),
-                    ),
-                  );
-                },
-              ),
             ),
           ],
         ),
         actions: [
+          OutlinedButton.icon(
+            icon: const Icon(Icons.copy_rounded, size: 18),
+            label: const Text('Копировать JSON'),
+            onPressed: () {
+              Clipboard.setData(ClipboardData(text: jsonString));
+              ScaffoldMessenger.of(ctx).showSnackBar(
+                const SnackBar(
+                  content: Text('JSON-копия скопирована в буфер обмена!'),
+                  backgroundColor: Colors.green,
+                ),
+              );
+            },
+          ),
           FilledButton(
             onPressed: () => Navigator.pop(ctx),
-            child: const Text('Закрыть'),
+            child: const Text('Готово'),
           ),
         ],
       ),

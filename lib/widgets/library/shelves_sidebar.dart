@@ -11,6 +11,7 @@ import '../../theme/app_theme.dart';
 import '../common/about_dialog.dart';
 import '../common/app_logo.dart';
 import '../common/update_dialog.dart';
+import 'webdav_sync_sheet.dart';
 
 class ShelvesSidebar extends StatelessWidget {
   const ShelvesSidebar({super.key});
@@ -118,22 +119,34 @@ class ShelvesSidebar extends StatelessWidget {
               const SizedBox(height: 18),
               ListTile(
                 shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
-                tileColor: AppTheme.primaryPink.withValues(alpha: 0.12),
+                tileColor: AppTheme.primaryPink.withValues(alpha: 0.14),
+                leading: const Icon(Icons.folder_zip_rounded, color: AppTheme.primaryPinkDark),
+                title: const Text('Полный архив (.zip)', style: TextStyle(fontWeight: FontWeight.bold)),
+                subtitle: const Text('Книги, обложки, закладки, цитаты, словарь и статистика'),
+                onTap: () {
+                  Navigator.pop(ctx);
+                  BackupService.exportZipBackup(context);
+                },
+              ),
+              const SizedBox(height: 8),
+              ListTile(
+                shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+                tileColor: Colors.black.withValues(alpha: 0.04),
                 leading: const Icon(Icons.file_upload_rounded, color: AppTheme.primaryPinkDark),
-                title: const Text('Создать копию (Экспорт в JSON)', style: TextStyle(fontWeight: FontWeight.bold)),
-                subtitle: const Text('Сохранить файл в Загрузки и скопировать'),
+                title: const Text('Лёгкий JSON-бэкап', style: TextStyle(fontWeight: FontWeight.bold)),
+                subtitle: const Text('Только база данных без обложек'),
                 onTap: () {
                   Navigator.pop(ctx);
                   BackupService.exportBackup(context);
                 },
               ),
-              const SizedBox(height: 10),
+              const SizedBox(height: 8),
               ListTile(
                 shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
                 tileColor: Colors.black.withValues(alpha: 0.04),
                 leading: const Icon(Icons.file_download_rounded, color: Colors.blueAccent),
-                title: const Text('Восстановить из файла (Импорт)', style: TextStyle(fontWeight: FontWeight.bold)),
-                subtitle: const Text('Выбрать сохраненный .json файл'),
+                title: const Text('Восстановить из .zip / .json', style: TextStyle(fontWeight: FontWeight.bold)),
+                subtitle: const Text('Выбрать сохранённую резервную копию'),
                 onTap: () {
                   Navigator.pop(ctx);
                   BackupService.importBackup(context);
@@ -395,13 +408,27 @@ class ShelvesSidebar extends StatelessWidget {
                 ListTile(
                   dense: true,
                   shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+                  leading: const Icon(Icons.cloud_sync_rounded, size: 20, color: AppTheme.primaryPinkDark),
+                  title: const Text(
+                    'Облачная синхронизация',
+                    style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600),
+                  ),
+                  subtitle: const Text(
+                    'WebDAV (Яндекс.Диск / Nextcloud)',
+                    style: TextStyle(fontSize: 10, color: Colors.grey),
+                  ),
+                  onTap: () => WebDavSyncSheet.show(context),
+                ),
+                ListTile(
+                  dense: true,
+                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
                   leading: const Icon(Icons.backup_rounded, size: 20, color: AppTheme.primaryPinkDark),
                   title: const Text(
                     'Резервная копия',
                     style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600),
                   ),
                   subtitle: const Text(
-                    'Экспорт / Импорт данных',
+                    'Полный .zip / JSON архив',
                     style: TextStyle(fontSize: 10, color: Colors.grey),
                   ),
                   onTap: () => _showBackupOptionsSheet(context),
