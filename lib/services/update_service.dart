@@ -106,7 +106,7 @@ class UpdateService {
 
       if (response.statusCode == 200 && response.data is Map) {
         final data = response.data as Map<String, dynamic>;
-        final tagName = (data['tag_name'] as String? ?? '').replaceAll('v', '').trim();
+        final tagName = (data['tag_name'] as String? ?? '').trim().replaceFirst(RegExp(r'^[vV]'), '');
         final body = data['body'] as String? ?? 'Новая версия LiReader!';
         final htmlUrl = data['html_url'] as String? ?? 'https://github.com/$repoOwner/$repoName/releases';
 
@@ -270,7 +270,7 @@ class UpdateService {
       await installApk(savePath);
       return true;
     } catch (e) {
-      if (CancelToken.isCancel(e as dynamic)) {
+      if (e is DioException && CancelToken.isCancel(e)) {
         downloadProgressNotifier.value = null;
         await _cancelNotification();
         return false;

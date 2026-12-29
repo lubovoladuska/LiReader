@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 import 'package:flutter/foundation.dart';
 import 'package:archive/archive.dart';
 import 'package:path/path.dart' as p;
@@ -50,10 +51,21 @@ class BookParserService {
         await booksDir.create(recursive: true);
       }
       final fileName = p.basename(sourcePath);
-      final destPath = p.join(booksDir.path, fileName);
-      final destFile = File(destPath);
+      final sourceLen = sourceFile.lengthSync();
+      var destPath = p.join(booksDir.path, fileName);
+      var destFile = File(destPath);
       if (await destFile.exists() && destFile.lengthSync() > 0) {
-        return destPath;
+        if (p.equals(sourceFile.path, destFile.path) || destFile.lengthSync() == sourceLen) {
+          return destPath;
+        }
+        // Avoid overwriting or returning an unrelated book that shares the same basename
+        final stem = p.basenameWithoutExtension(sourcePath);
+        final ext = p.extension(sourcePath);
+        destPath = p.join(booksDir.path, '${stem}_$sourceLen$ext');
+        destFile = File(destPath);
+        if (await destFile.exists() && destFile.lengthSync() == sourceLen) {
+          return destPath;
+        }
       }
       final copied = await sourceFile.copy(destPath);
       return copied.path;
@@ -497,47 +509,76 @@ class BookParserService {
     }
   }
 
-  static Future<BookParsedData> parseTxt(String filePath) async {
-    final file = File(filePath);
-    final rawText = await file.readAsString();
-    final fileName = p.basenameWithoutExtension(filePath);
+  static String _decodeTextBytesAuto(List<int> bytes) {
+    if (bytes.isEmpty) return '';
+    if (bytes.length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF) {
+      return utf8.decode(bytes.sublist(3), allowMalformed: true);
+    }
+    try {
+      return utf8.decode(bytes, allowMalformed: false);
+    } catch (_) {
+      return _decodeCp1251(bytes);
+    }
+  }
 
-    final chapters = <BookChapter>[];
-    // Split text into readable chunks if very large (e.g. ~4000 words or by chapter headers)
+  /// Exposed for unit testing of TXT encoding & chapter splitting.
+  @visibleForTesting
+  static BookParsedData parseTxtBytesForTest(List<int> bytes, String fallbackTitle) {
+    return _parseTxtFromBytes(bytes, fallbackTitle);
+  }
+
+  static Future<BookParsedData> parseTxt(String filePath) async {
+    return Isolate.run(() {
+      final bytes = File(filePath).readAsBytesSync();
+      final fileName = p.basenameWithoutExtension(filePath);
+      return _parseTxtFromBytes(bytes, fileName);
+    });
+  }
+
+  static final RegExp _chapterHeadingRegex = RegExp(
+    r'^(?:Том|Книга|Часть|Глава|Пролог|Эпилог|Volume|Book|Part|Chapter|Prologue|Epilogue)(?:\s+[0-9IVXLCDMА-Яа-яA-Za-z.\-]+)?(?:\s*[:.\-—].*)?$',
+    caseSensitive: false,
+  );
+
+  static BookParsedData _parseTxtFromBytes(List<int> bytes, String fileName) {
+    final rawText = _decodeTextBytesAuto(bytes);
+    final rawChunks = <(String title, String content)>[];
+
     final lines = const LineSplitter().convert(rawText);
     final buffer = StringBuffer();
-    int chapterIndex = 0;
     String currentTitle = 'Глава 1';
 
     for (final line in lines) {
       final trimmed = line.trim();
-      final isHeading = trimmed.startsWith('# ') ||
-          trimmed.startsWith('## ') ||
-          RegExp(r'^(Глава|Часть|Chapter|Part)\s+\d+', caseSensitive: false).hasMatch(trimmed);
+      final isMarkdownH = trimmed.startsWith('# ') || trimmed.startsWith('## ') || trimmed.startsWith('### ');
+      final isBookHeading = trimmed.length <= 90 && _chapterHeadingRegex.hasMatch(trimmed);
 
-      if (isHeading && buffer.isNotEmpty) {
+      if (isMarkdownH || isBookHeading) {
         final content = sanitizeReadingText(buffer.toString());
         if (content.isNotEmpty) {
-          chapters.add(BookChapter(
-            index: chapterIndex,
-            title: currentTitle,
-            content: content,
-          ));
-          chapterIndex++;
+          rawChunks.add((currentTitle, content));
         }
-        currentTitle = trimmed.replaceAll(RegExp(r'^#+\s*'), '');
+        currentTitle = trimmed.replaceAll(RegExp(r'^#+\s*'), '').trim();
         buffer.clear();
       }
       buffer.writeln(line);
     }
 
-    if (buffer.isNotEmpty || chapters.isEmpty) {
+    if (buffer.isNotEmpty || rawChunks.isEmpty) {
       final content = sanitizeReadingText(buffer.toString());
-      if (content.isNotEmpty || chapters.isEmpty) {
+      if (content.isNotEmpty || rawChunks.isEmpty) {
+        rawChunks.add((currentTitle, content.isNotEmpty ? content : 'Пустой документ'));
+      }
+    }
+
+    final chapters = <BookChapter>[];
+    for (final chunk in rawChunks) {
+      final pieces = _splitOversizedTextChunk(chunk.$1, chunk.$2);
+      for (final piece in pieces) {
         chapters.add(BookChapter(
-          index: chapterIndex,
-          title: currentTitle,
-          content: content.isNotEmpty ? content : 'Пустой документ',
+          index: chapters.length,
+          title: piece.$1,
+          content: piece.$2,
         ));
       }
     }
@@ -549,40 +590,143 @@ class BookParserService {
     );
   }
 
+  /// Splits monolithic or oversized chapters (>40k chars) cleanly along headings or paragraph boundaries
+  /// so multi-volume books without `<section>` tags never freeze or trap the reader in a 1-chapter wall.
+  static List<(String, String)> _splitOversizedTextChunk(String baseTitle, String content) {
+    const int maxSingleChapterChars = 40000;
+    const int targetChunkChars = 26000;
+
+    if (content.length <= maxSingleChapterChars) {
+      return [(baseTitle, content)];
+    }
+
+    final paragraphs = content.split('\n\n').where((p) => p.trim().isNotEmpty).toList();
+    if (paragraphs.length <= 1) {
+      return [(baseTitle, content)];
+    }
+
+    final byHeadings = <(String, List<String>)>[];
+    String activeTitle = baseTitle;
+    var activeParas = <String>[];
+    for (final para in paragraphs) {
+      final trimmed = para.trim();
+      final isHeading = trimmed.length <= 90 && !trimmed.contains('\n') && _chapterHeadingRegex.hasMatch(trimmed);
+      if (isHeading && activeParas.isNotEmpty) {
+        byHeadings.add((activeTitle, activeParas));
+        activeTitle = trimmed;
+        activeParas = [para];
+      } else {
+        activeParas.add(para);
+      }
+    }
+    if (activeParas.isNotEmpty) {
+      byHeadings.add((activeTitle, activeParas));
+    }
+
+    final result = <(String, String)>[];
+    for (final group in byHeadings) {
+      final gTitle = group.$1;
+      final gParas = group.$2;
+      final joined = gParas.join('\n\n');
+      if (joined.length <= maxSingleChapterChars) {
+        result.add((gTitle, joined));
+        continue;
+      }
+
+      final partBuffers = <String>[];
+      final currentBuf = StringBuffer();
+      for (final pText in gParas) {
+        if (currentBuf.length >= targetChunkChars) {
+          partBuffers.add(currentBuf.toString().trim());
+          currentBuf.clear();
+        }
+        if (currentBuf.isNotEmpty) currentBuf.write('\n\n');
+        currentBuf.write(pText);
+      }
+      if (currentBuf.isNotEmpty) {
+        partBuffers.add(currentBuf.toString().trim());
+      }
+
+      for (int i = 0; i < partBuffers.length; i++) {
+        final suffix = partBuffers.length > 1 ? ' (ч. ${i + 1})' : '';
+        result.add(('$gTitle$suffix', partBuffers[i]));
+      }
+    }
+
+    return result;
+  }
+
+  static String _normalizeEpubArchivePath(String baseDir, String rawHref) {
+    final cleanHref = Uri.decodeFull(rawHref.split('#').first).replaceAll(r'\', '/');
+    final joined = baseDir.isEmpty ? cleanHref : p.posix.join(baseDir, cleanHref);
+    return p.posix.normalize(joined);
+  }
+
+  /// Exposed for unit testing of EPUB parsing & footnote extraction.
+  @visibleForTesting
+  static BookParsedData parseEpubBytesForTest(List<int> bytes, String fallbackTitle) {
+    return _parseEpubFromBytes(bytes, fallbackTitle);
+  }
+
   static Future<BookParsedData> parseEpub(String filePath) async {
-    final bytes = await File(filePath).readAsBytes();
+    return Isolate.run(() {
+      final bytes = File(filePath).readAsBytesSync();
+      final fallbackTitle = p.basenameWithoutExtension(filePath);
+      return _parseEpubFromBytes(bytes, fallbackTitle);
+    });
+  }
+
+  static BookParsedData _parseEpubFromBytes(List<int> bytes, String fallbackTitle) {
     final archive = ZipDecoder().decodeBytes(bytes);
 
-    String title = p.basenameWithoutExtension(filePath);
+    String title = fallbackTitle;
     String author = 'Неизвестный автор';
     final chapters = <BookChapter>[];
 
-    // Find container.xml to locate OPF
-    final containerFile = archive.findFile('META-INF/container.xml');
+    final filesByNormPath = <String, ArchiveFile>{};
+    final filesByLowerPath = <String, ArchiveFile>{};
+    for (final f in archive.files) {
+      if (!f.isFile) continue;
+      final norm = p.posix.normalize(f.name.replaceAll(r'\', '/'));
+      filesByNormPath[norm] = f;
+      filesByLowerPath[norm.toLowerCase()] = f;
+    }
+
+    ArchiveFile? findInArchive(String rawPath) {
+      final norm = p.posix.normalize(rawPath.replaceAll(r'\', '/'));
+      return filesByNormPath[norm] ?? filesByLowerPath[norm.toLowerCase()];
+    }
+
+    final containerFile = findInArchive('META-INF/container.xml');
     String? opfPath;
     if (containerFile != null) {
-      final xmlDoc = XmlDocument.parse(utf8.decode(containerFile.content as List<int>));
-      final rootfile = xmlDoc.findAllElements('rootfile').firstOrNull;
-      opfPath = rootfile?.getAttribute('full-path');
+      try {
+        final xmlDoc = XmlDocument.parse(utf8.decode(containerFile.content as List<int>, allowMalformed: true));
+        final rootfile = xmlDoc.findAllElements('rootfile').firstOrNull;
+        opfPath = rootfile?.getAttribute('full-path');
+      } catch (_) {}
     }
 
     opfPath ??= 'content.opf';
-    final opfFile = archive.findFile(opfPath) ?? archive.files.firstWhere(
-      (f) => f.name.endsWith('.opf'),
+    final opfFile = findInArchive(opfPath) ?? archive.files.firstWhere(
+      (f) => f.isFile && f.name.toLowerCase().endsWith('.opf'),
       orElse: () => archive.files.first,
     );
 
-    String opfDir = p.dirname(opfFile.name);
+    String opfDir = p.posix.dirname(opfFile.name.replaceAll(r'\', '/'));
     if (opfDir == '.') opfDir = '';
 
-    final opfXml = XmlDocument.parse(utf8.decode(opfFile.content as List<int>));
-    final titleElem = opfXml.findAllElements('dc:title').firstOrNull;
-    if (titleElem != null) title = titleElem.innerText.trim();
+    final opfXml = XmlDocument.parse(utf8.decode(opfFile.content as List<int>, allowMalformed: true));
+    final titleElem = opfXml.findAllElements('dc:title').firstOrNull ?? opfXml.findAllElements('title').firstOrNull;
+    if (titleElem != null && titleElem.innerText.trim().isNotEmpty) {
+      title = titleElem.innerText.trim();
+    }
 
-    final creatorElem = opfXml.findAllElements('dc:creator').firstOrNull;
-    if (creatorElem != null) author = creatorElem.innerText.trim();
+    final creatorElem = opfXml.findAllElements('dc:creator').firstOrNull ?? opfXml.findAllElements('creator').firstOrNull;
+    if (creatorElem != null && creatorElem.innerText.trim().isNotEmpty) {
+      author = creatorElem.innerText.trim();
+    }
 
-    // Map manifest items
     final manifestItems = <String, String>{};
     for (final item in opfXml.findAllElements('item')) {
       final id = item.getAttribute('id');
@@ -592,15 +736,15 @@ class BookParserService {
       }
     }
 
-    // Extract NCX table of contents if available
     final tocTitles = <String, String>{};
     final ncxItem = manifestItems.entries.firstWhere(
-      (e) => e.value.endsWith('.ncx'),
+      (e) => e.value.toLowerCase().endsWith('.ncx'),
       orElse: () => const MapEntry('', ''),
     );
     if (ncxItem.value.isNotEmpty) {
-      final ncxPath = opfDir.isEmpty ? ncxItem.value : p.join(opfDir, ncxItem.value).replaceAll(r'\', '/');
-      final ncxFile = archive.findFile(ncxPath);
+      final ncxFullPath = _normalizeEpubArchivePath(opfDir, ncxItem.value);
+      final ncxDir = p.posix.dirname(ncxFullPath) == '.' ? '' : p.posix.dirname(ncxFullPath);
+      final ncxFile = findInArchive(ncxFullPath);
       if (ncxFile != null) {
         try {
           final ncxXml = XmlDocument.parse(utf8.decode(ncxFile.content as List<int>, allowMalformed: true));
@@ -608,33 +752,28 @@ class BookParserService {
             final label = navPoint.findAllElements('text').firstOrNull?.innerText.trim();
             final src = navPoint.findAllElements('content').firstOrNull?.getAttribute('src');
             if (label != null && src != null && label.isNotEmpty) {
-              final pureSrc = src.split('#').first;
-              tocTitles[pureSrc] = label;
+              final targetPath = _normalizeEpubArchivePath(ncxDir, src);
+              tocTitles.putIfAbsent(targetPath, () => label);
             }
           }
         } catch (_) {}
       }
     }
 
-    // Spine reading order
-    int chapterIndex = 0;
     for (final itemref in opfXml.findAllElements('itemref')) {
       final idref = itemref.getAttribute('idref');
       if (idref != null && manifestItems.containsKey(idref)) {
         final href = manifestItems[idref]!;
-        final fullPath = opfDir.isEmpty ? href : p.join(opfDir, href).replaceAll(r'\', '/');
-        final contentFile = archive.findFile(fullPath);
+        final fullPath = _normalizeEpubArchivePath(opfDir, href);
+        final contentFile = findInArchive(fullPath);
         if (contentFile != null) {
           final htmlContent = utf8.decode(contentFile.content as List<int>, allowMalformed: true);
           final cleanText = _extractTextFromHtml(htmlContent);
-          
+
           if (cleanText.trim().isNotEmpty) {
-            String detectedTitle = '';
-            if (tocTitles.containsKey(href)) {
-              detectedTitle = tocTitles[href]!;
-            } else {
-              // Try to find first heading in HTML or fallback to first line
-              final hMatch = RegExp(r'<h[1-3][^>]*>(.*?)</h[1-3]>', caseSensitive: false).firstMatch(htmlContent);
+            String detectedTitle = tocTitles[fullPath] ?? '';
+            if (detectedTitle.isEmpty) {
+              final hMatch = RegExp(r'<h[1-3][^>]*>([\s\S]*?)</h[1-3]>', caseSensitive: false).firstMatch(htmlContent);
               if (hMatch != null) {
                 detectedTitle = _extractTextFromHtml(hMatch.group(1) ?? '');
               }
@@ -646,14 +785,14 @@ class BookParserService {
               }
             }
 
-            final finalTitle = detectedTitle.isNotEmpty ? detectedTitle : 'Раздел ${chapterIndex + 1}';
-
-            chapters.add(BookChapter(
-              index: chapterIndex,
-              title: finalTitle,
-              content: cleanText,
-            ));
-            chapterIndex++;
+            final finalTitle = detectedTitle.isNotEmpty ? detectedTitle : 'Раздел ${chapters.length + 1}';
+            for (final piece in _splitOversizedTextChunk(finalTitle, cleanText)) {
+              chapters.add(BookChapter(
+                index: chapters.length,
+                title: piece.$1,
+                content: piece.$2,
+              ));
+            }
           }
         }
       }
@@ -667,57 +806,53 @@ class BookParserService {
       ));
     }
 
-    // Extract footnotes from HTML/XHTML files in EPUB
     final footnotes = <String, String>{};
+    void registerFootnote(String? rawId, String rawHtmlBody) {
+      final id = rawId?.trim();
+      if (id == null || id.isEmpty) return;
+      final txt = _extractTextFromHtml(rawHtmlBody);
+      if (txt.isEmpty || txt.length >= 3000) return;
+      footnotes[id] = txt;
+      footnotes['#$id'] = txt;
+      final numMatch = RegExp(r'^\D*(\d+)\D*$').firstMatch(id);
+      if (numMatch != null) {
+        footnotes[numMatch.group(1)!] = txt;
+        footnotes['[${numMatch.group(1)!}]'] = txt;
+      }
+    }
+
+    final asideRegex = RegExp(r"""<aside[^>]*id=['"]([^'"]+)['"][^>]*>([\s\S]*?)</aside>""", caseSensitive: false);
+    final noteClassRegex = RegExp(
+      r"""<([a-z0-9]+)[^>]*id=['"]([^'"]+)['"][^>]*(?:class|epub:type)=['"][^'"]*(?:footnote|endnote|rearnote|annotation|note\b)[^'"]*['"][^>]*>([\s\S]*?)</\1>""",
+      caseSensitive: false,
+    );
+    final noteClassRevRegex = RegExp(
+      r"""<([a-z0-9]+)[^>]*(?:class|epub:type)=['"][^'"]*(?:footnote|endnote|rearnote|annotation|note\b)[^'"]*['"][^>]*id=['"]([^'"]+)['"][^>]*>([\s\S]*?)</\1>""",
+      caseSensitive: false,
+    );
+    final genericIdElemRegex = RegExp(
+      r"""<([a-z0-9]+)[^>]*id=['"]([^'"]+)['"][^>]*>([\s\S]*?)</\1>""",
+      caseSensitive: false,
+    );
+
     for (final file in archive.files) {
+      if (!file.isFile) continue;
       final name = file.name.toLowerCase();
       if (name.endsWith('.xhtml') || name.endsWith('.html') || name.endsWith('.htm')) {
         try {
           final html = utf8.decode(file.content as List<int>, allowMalformed: true);
-          final asideMatches = RegExp(r"""<aside[^>]*id=['"]([^'"]+)['"][^>]*>([\s\S]*?)</aside>""", caseSensitive: false).allMatches(html);
-          for (final m in asideMatches) {
-            final id = m.group(1)?.trim();
-            final txt = _extractTextFromHtml(m.group(2) ?? '');
-            if (id != null && id.isNotEmpty && txt.isNotEmpty) {
-              footnotes[id] = txt;
-              footnotes['#$id'] = txt;
-              final numMatch = RegExp(r'^\D*(\d+)\D*$').firstMatch(id);
-              if (numMatch != null) {
-                footnotes[numMatch.group(1)!] = txt;
-                footnotes['[${numMatch.group(1)!}]'] = txt;
-              }
-            }
+          for (final m in asideRegex.allMatches(html)) {
+            registerFootnote(m.group(1), m.group(2) ?? '');
           }
-
-          final noteElemMatches = RegExp(r"""<([a-z0-9]+)[^>]*id=['"]([^'"]+)['"][^>]*class=['"][^'"]*(?:footnote|endnote|annotation)[^'"]*['"][^>]*>([\s\S]*?)</>""", caseSensitive: false).allMatches(html);
-          for (final m in noteElemMatches) {
-            final id = m.group(2)?.trim();
-            final txt = _extractTextFromHtml(m.group(3) ?? '');
-            if (id != null && id.isNotEmpty && txt.isNotEmpty) {
-              footnotes[id] = txt;
-              footnotes['#$id'] = txt;
-              final numMatch = RegExp(r'^\D*(\d+)\D*$').firstMatch(id);
-              if (numMatch != null) {
-                footnotes[numMatch.group(1)!] = txt;
-                footnotes['[${numMatch.group(1)!}]'] = txt;
-              }
-            }
+          for (final m in noteClassRegex.allMatches(html)) {
+            registerFootnote(m.group(2), m.group(3) ?? '');
           }
-
+          for (final m in noteClassRevRegex.allMatches(html)) {
+            registerFootnote(m.group(2), m.group(3) ?? '');
+          }
           if (name.contains('note') || name.contains('comment') || name.contains('fn')) {
-            final idElemMatches = RegExp(r"""<([a-z0-9]+)[^>]*id=['"]([^'"]+)['"][^>]*>([\s\S]*?)</>""", caseSensitive: false).allMatches(html);
-            for (final m in idElemMatches) {
-              final id = m.group(2)?.trim();
-              final txt = _extractTextFromHtml(m.group(3) ?? '');
-              if (id != null && id.isNotEmpty && txt.isNotEmpty && txt.length < 2000) {
-                footnotes[id] = txt;
-                footnotes['#$id'] = txt;
-                final numMatch = RegExp(r'^\D*(\d+)\D*$').firstMatch(id);
-                if (numMatch != null) {
-                  footnotes[numMatch.group(1)!] = txt;
-                  footnotes['[${numMatch.group(1)!}]'] = txt;
-                }
-              }
+            for (final m in genericIdElemRegex.allMatches(html)) {
+              registerFootnote(m.group(2), m.group(3) ?? '');
             }
           }
         } catch (_) {}
@@ -776,81 +911,187 @@ class BookParserService {
       if (full.isNotEmpty) author = full;
     }
 
-    final bodyMatch = RegExp(r'<body[^>]*>([\s\S]*?)</body>', caseSensitive: false).firstMatch(rawXml);
-    final bodyText = bodyMatch != null ? bodyMatch.group(1)! : rawXml;
-
-    final chapters = <BookChapter>[];
-    final sectionMatches = RegExp(r'<section[^>]*>([\s\S]*?)</section>', caseSensitive: false).allMatches(bodyText);
-
-    int idx = 0;
-    for (final secMatch in sectionMatches) {
-      final secContent = secMatch.group(1)!;
-      final titleMatch = RegExp(r'<title[^>]*>([\s\S]*?)</title>', caseSensitive: false).firstMatch(secContent);
-      String secTitle = 'Глава ${idx + 1}';
-      if (titleMatch != null) {
-        final t = sanitizeReadingText(titleMatch.group(1)!.replaceAll(RegExp(r'<[^>]+>'), ' '));
-        if (t.isNotEmpty) secTitle = t;
-      }
-
-      final pMatches = RegExp(r'<p[^>]*>([\s\S]*?)</p>', caseSensitive: false).allMatches(secContent);
-      final paragraphs = <String>[];
-      for (final pm in pMatches) {
-        final pClean = sanitizeReadingText(pm.group(1)!.replaceAll(RegExp(r'<[^>]+>'), ' '));
-        if (pClean.isNotEmpty) paragraphs.add(pClean);
-      }
-
-      final chapterText = paragraphs.join('\n\n');
-      if (chapterText.isNotEmpty) {
-        chapters.add(BookChapter(index: idx, title: secTitle, content: chapterText));
-        idx++;
-      }
-    }
-
-    if (chapters.isEmpty) {
-      final pMatches = RegExp(r'<p[^>]*>([\s\S]*?)</p>', caseSensitive: false).allMatches(bodyText);
-      final allPs = <String>[];
-      for (final pm in pMatches) {
-        final pClean = sanitizeReadingText(pm.group(1)!.replaceAll(RegExp(r'<[^>]+>'), ' '));
-        if (pClean.isNotEmpty) allPs.add(pClean);
-      }
-      final fullText = allPs.join('\n\n');
-      chapters.add(BookChapter(
-        index: 0,
-        title: 'Начало книги',
-        content: fullText.isNotEmpty ? fullText : 'Пустой документ FB2',
-      ));
-    }
-
     final footnotes = <String, String>{};
-    final notesBodyMatch = RegExp(r"""<body[^>]*name=['"](?:notes|comments)['"][^>]*>([\s\S]*?)</body>""", caseSensitive: false).firstMatch(rawXml);
-    if (notesBodyMatch != null) {
-      final nbText = notesBodyMatch.group(1)!;
+    final notesBodyRegex = RegExp(r"""<body[^>]*name=['"][^'"]*(?:note|comment)[^'"]*['"][^>]*>([\s\S]*?)</body>""", caseSensitive: false);
+    for (final nbMatch in notesBodyRegex.allMatches(rawXml)) {
+      final nbText = nbMatch.group(1)!;
       final secMatches = RegExp(r"""<section[^>]*id=['"]([^'"]+)['"][^>]*>([\s\S]*?)</section>""", caseSensitive: false).allMatches(nbText);
       for (final sm in secMatches) {
         final id = sm.group(1)!.trim();
         final rawSec = sm.group(2)!;
-        final titleMatch = RegExp(r'<title[^>]*>([\s\S]*?)</title>', caseSensitive: false).firstMatch(rawSec);
-        final title = titleMatch != null ? sanitizeReadingText(titleMatch.group(1)!.replaceAll(RegExp(r'<[^>]+>'), ' ')) : '';
+        final tMatch = RegExp(r'<title[^>]*>([\s\S]*?)</title>', caseSensitive: false).firstMatch(rawSec);
+        final noteTitle = tMatch != null ? sanitizeReadingText(tMatch.group(1)!.replaceAll(RegExp(r'<[^>]+>'), ' ')) : '';
         final pMatches = RegExp(r'<p[^>]*>([\s\S]*?)</p>', caseSensitive: false).allMatches(rawSec);
-        final ps = pMatches.map((m) => sanitizeReadingText(m.group(1)!.replaceAll(RegExp(r'<[^>]+>'), ' '))).where((s) => s.isNotEmpty).join('\n\n');
+        final ps = pMatches
+            .map((m) => sanitizeReadingText(m.group(1)!.replaceAll(RegExp(r'<[^>]+>'), ' ')))
+            .where((s) => s.isNotEmpty)
+            .join('\n\n');
         if (ps.isNotEmpty) {
           footnotes[id] = ps;
           footnotes['#$id'] = ps;
-          if (title.isNotEmpty) {
-            footnotes[title] = ps;
-            footnotes['[$title]'] = ps;
+          if (noteTitle.isNotEmpty) {
+            footnotes[noteTitle] = ps;
+            footnotes['[$noteTitle]'] = ps;
           }
         }
+      }
+    }
+
+    // Remove notes bodies, then collect ALL remaining <body> blocks (supports multi-volume FB2s with multiple <body>)
+    final xmlWithoutNotes = rawXml.replaceAll(notesBodyRegex, '');
+    final bodyMatches = RegExp(r'<body[^>]*>([\s\S]*?)</body>', caseSensitive: false).allMatches(xmlWithoutNotes).toList();
+    final combinedBodyText = bodyMatches.isNotEmpty
+        ? bodyMatches.map((m) => m.group(1)!).join('\n')
+        : xmlWithoutNotes;
+
+    final chapters = <BookChapter>[];
+    // Split along `<section...>` boundaries so nested `<section>` wrappers (e.g. Volume -> Chapters)
+    // never duplicate paragraphs or break non-greedy regexes.
+    final rawSegments = combinedBodyText.split(RegExp(r'<section\b[^>]*>', caseSensitive: false));
+    String pendingVolumePrefix = '';
+
+    for (int sIdx = 1; sIdx < rawSegments.length; sIdx++) {
+      var seg = rawSegments[sIdx];
+      // Strip closing </section> tags at the end of leaf blocks
+      seg = seg.replaceAll(RegExp(r'</section>', caseSensitive: false), '');
+
+      String segTitle = '';
+      final tMatch = RegExp(r'<title[^>]*>([\s\S]*?)</title>', caseSensitive: false).firstMatch(seg);
+      if (tMatch != null) {
+        segTitle = sanitizeReadingText(tMatch.group(1)!.replaceAll(RegExp(r'<[^>]+>'), ' ')).replaceAll('\n', ' — ');
+        seg = seg.replaceRange(tMatch.start, tMatch.end, '');
+      }
+
+      final pMatches = RegExp(r'<(?:p|subtitle)[^>]*>([\s\S]*?)</(?:p|subtitle)>', caseSensitive: false).allMatches(seg);
+      final paragraphs = <String>[];
+      for (final pm in pMatches) {
+        final pClean = sanitizeReadingText(_preserveFb2InlineNoteLinks(pm.group(1)!).replaceAll(RegExp(r'<[^>]+>'), ' '));
+        if (pClean.isNotEmpty) paragraphs.add(pClean);
+      }
+
+      if (paragraphs.isEmpty) {
+        // Pure wrapper section (e.g. "Том 1") before nested child chapters
+        if (segTitle.isNotEmpty) {
+          pendingVolumePrefix = segTitle;
+        }
+        continue;
+      }
+
+      String effectiveTitle = segTitle.isNotEmpty ? segTitle : 'Глава ${chapters.length + 1}';
+      if (pendingVolumePrefix.isNotEmpty && !effectiveTitle.toLowerCase().contains(pendingVolumePrefix.toLowerCase())) {
+        effectiveTitle = '$pendingVolumePrefix • $effectiveTitle';
+        pendingVolumePrefix = '';
+      }
+
+      final chapterText = paragraphs.join('\n\n');
+      for (final piece in _splitOversizedTextChunk(effectiveTitle, chapterText)) {
+        chapters.add(BookChapter(index: chapters.length, title: piece.$1, content: piece.$2));
+      }
+    }
+
+    if (chapters.isEmpty) {
+      final pMatches = RegExp(r'<(?:p|subtitle)[^>]*>([\s\S]*?)</(?:p|subtitle)>', caseSensitive: false).allMatches(combinedBodyText);
+      final allPs = <String>[];
+      for (final pm in pMatches) {
+        final pClean = sanitizeReadingText(_preserveFb2InlineNoteLinks(pm.group(1)!).replaceAll(RegExp(r'<[^>]+>'), ' '));
+        if (pClean.isNotEmpty) allPs.add(pClean);
+      }
+      final fullText = allPs.join('\n\n');
+      if (fullText.isNotEmpty) {
+        for (final piece in _splitOversizedTextChunk(title, fullText)) {
+          chapters.add(BookChapter(index: chapters.length, title: piece.$1, content: piece.$2));
+        }
+      } else {
+        chapters.add(BookChapter(
+          index: 0,
+          title: 'Начало книги',
+          content: 'Пустой документ FB2',
+        ));
       }
     }
 
     return BookParsedData(title: title, author: author, chapters: chapters, footnotes: footnotes);
   }
 
+  static String _preserveFb2InlineNoteLinks(String rawFragment) {
+    return rawFragment.replaceAllMapped(
+      RegExp(r"""<a\b[^>]*(?:type=['"]note['"]|href=['"]#[^'"]+['"])[^>]*>([\s\S]*?)</a>""", caseSensitive: false),
+      (m) {
+        final inner = m.group(1)?.replaceAll(RegExp(r'<[^>]+>'), '').trim() ?? '';
+        if (inner.isEmpty) return '';
+        if (inner.startsWith('[') && inner.endsWith(']')) return ' $inner ';
+        if (inner.length <= 12) return ' [$inner] ';
+        return inner;
+      },
+    );
+  }
+
+  static String _extractFb2NodeText(XmlNode node) {
+    if (node is XmlText || node is XmlCDATA) {
+      return node.value ?? '';
+    }
+    if (node is XmlElement) {
+      final local = node.name.local.toLowerCase();
+      if (local == 'a') {
+        final typeAttr = node.getAttribute('type')?.toLowerCase() ?? '';
+        final hrefAttr = node.attributes
+                .firstWhere(
+                  (a) => a.name.local.toLowerCase() == 'href',
+                  orElse: () => XmlAttribute(XmlName('href'), ''),
+                )
+                .value
+                .trim();
+        final inner = node.innerText.trim();
+        if (inner.isEmpty) return '';
+        final looksLikeNote = typeAttr == 'note' ||
+            (hrefAttr.startsWith('#') && RegExp(r'^\[?(?:\*+|\d+|[a-zA-Z0-9_\-]{1,8})\]?$').hasMatch(inner));
+        if (looksLikeNote) {
+          return inner.startsWith('[') && inner.endsWith(']') ? ' $inner ' : ' [$inner] ';
+        }
+      }
+      final buf = StringBuffer();
+      for (final child in node.children) {
+        buf.write(_extractFb2NodeText(child));
+      }
+      return buf.toString();
+    }
+    return '';
+  }
+
+  static String _extractFb2Title(XmlElement? titleElem) {
+    if (titleElem == null) return '';
+    final parts = <String>[];
+    for (final pElem in titleElem.findElements('p')) {
+      final t = sanitizeReadingText(pElem.innerText);
+      if (t.isNotEmpty) parts.add(t);
+    }
+    if (parts.isNotEmpty) {
+      return parts.join(' — ');
+    }
+    return sanitizeReadingText(titleElem.innerText).replaceAll('\n', ' — ');
+  }
+
+  static void _collectDirectFb2Blocks(XmlElement container, List<String> outParagraphs) {
+    for (final child in container.children.whereType<XmlElement>()) {
+      final tag = child.name.local.toLowerCase();
+      if (tag == 'section' || tag == 'title' || tag == 'image' || tag == 'binary') {
+        continue;
+      }
+      if (tag == 'p' || tag == 'v' || tag == 'subtitle' || tag == 'text-author') {
+        final txt = sanitizeReadingText(_extractFb2NodeText(child));
+        if (txt.isNotEmpty) outParagraphs.add(txt);
+      } else if (tag == 'epigraph' || tag == 'poem' || tag == 'stanza' || tag == 'cite' || tag == 'annotation') {
+        _collectDirectFb2Blocks(child, outParagraphs);
+      }
+    }
+  }
+
   static Future<BookParsedData> parseFb2(String filePath) async {
-    final bytes = await _loadFb2Bytes(filePath);
-    final rawContent = _decodeFb2Bytes(bytes);
-    return parseFb2ContentForTest(rawContent, p.basenameWithoutExtension(filePath));
+    return Isolate.run(() async {
+      final bytes = await _loadFb2Bytes(filePath);
+      final rawContent = _decodeFb2Bytes(bytes);
+      return parseFb2ContentForTest(rawContent, p.basenameWithoutExtension(filePath));
+    });
   }
 
   static BookParsedData parseFb2ContentForTest(String rawContent, String fallbackTitle) {
@@ -866,7 +1107,9 @@ class BookParserService {
       final titleInfo = xml.findAllElements('title-info').firstOrNull;
       if (titleInfo != null) {
         final bookTitle = titleInfo.findAllElements('book-title').firstOrNull;
-        if (bookTitle != null) title = bookTitle.innerText.trim();
+        if (bookTitle != null && bookTitle.innerText.trim().isNotEmpty) {
+          title = bookTitle.innerText.trim();
+        }
 
         final authorElem = titleInfo.findAllElements('author').firstOrNull;
         if (authorElem != null) {
@@ -879,24 +1122,32 @@ class BookParserService {
 
       final footnotes = <String, String>{};
       final bodies = xml.findAllElements('body').toList();
-      XmlElement? mainBody;
+      final mainBodies = <XmlElement>[];
       final notesBodies = <XmlElement>[];
 
       for (final body in bodies) {
         final name = body.getAttribute('name')?.toLowerCase() ?? '';
-        if (name.contains('note') || name.contains('comment')) {
+        final isExplicitNotes = name.contains('note') || name.contains('comment');
+        if (isExplicitNotes) {
           notesBodies.add(body);
-        } else if (mainBody == null) {
-          mainBody = body;
-        } else {
-          final hasNotes = body.findAllElements('section').any((s) {
-            final id = s.getAttribute('id')?.toLowerCase() ?? '';
-            return id.startsWith('n_') || id.startsWith('note') || id.startsWith('comment');
-          });
-          if (hasNotes) {
+          continue;
+        }
+
+        // Heuristic: only treat a secondary unnamed body as notes if ALL its sections look like short footnote IDs
+        if (mainBodies.isNotEmpty) {
+          final bodySections = body.findElements('section').toList();
+          final allLookLikeNotes = bodySections.isNotEmpty &&
+              bodySections.every((s) {
+                final id = s.getAttribute('id')?.toLowerCase() ?? '';
+                return id.startsWith('n_') || id.startsWith('note') || id.startsWith('fn') || id.startsWith('comment');
+              });
+          if (allLookLikeNotes) {
             notesBodies.add(body);
+            continue;
           }
         }
+
+        mainBodies.add(body);
       }
 
       for (final nBody in notesBodies) {
@@ -919,6 +1170,11 @@ class BookParserService {
             if (id.isNotEmpty) {
               footnotes[id] = noteText;
               footnotes['#$id'] = noteText;
+              final numMatch = RegExp(r'^\D*(\d+)\D*$').firstMatch(id);
+              if (numMatch != null) {
+                footnotes.putIfAbsent(numMatch.group(1)!, () => noteText);
+                footnotes.putIfAbsent('[${numMatch.group(1)!}]', () => noteText);
+              }
             }
             if (secTitle.isNotEmpty) {
               footnotes[secTitle] = noteText;
@@ -929,45 +1185,108 @@ class BookParserService {
       }
 
       final chapters = <BookChapter>[];
-      final rawSections = mainBody != null ? mainBody.findAllElements('section') : xml.findAllElements('section');
-      final sections = rawSections.where((s) {
-        final id = s.getAttribute('id')?.trim() ?? '';
-        return !footnotes.containsKey(id);
-      });
-      int idx = 0;
 
-      for (final sec in sections) {
-        final secTitle = sec.findAllElements('title').firstOrNull?.innerText.trim() ?? 'Глава ${idx + 1}';
-        final titleElem = sec.findElements('title').firstOrNull;
+      void appendChapterChunks(String rawTitle, List<String> paragraphs) {
+        final joined = sanitizeReadingText(paragraphs.join('\n\n'));
+        if (joined.isEmpty) return;
+        final safeTitle = rawTitle.trim().isNotEmpty ? rawTitle.trim() : 'Глава ${chapters.length + 1}';
+        for (final piece in _splitOversizedTextChunk(safeTitle, joined)) {
+          chapters.add(BookChapter(
+            index: chapters.length,
+            title: piece.$1,
+            content: piece.$2,
+          ));
+        }
+      }
 
-        final paragraphs = <String>[];
-        for (final pElem in sec.findAllElements('p')) {
-          if (titleElem != null && titleElem.descendants.contains(pElem)) continue;
-          final pText = sanitizeReadingText(pElem.innerText);
-          if (pText.isNotEmpty) {
-            paragraphs.add(pText);
+      void walkSection(XmlElement sec, String parentBreadcrumb) {
+        final id = sec.getAttribute('id')?.trim() ?? '';
+        if (id.isNotEmpty && footnotes.containsKey(id)) return;
+
+        final ownTitle = _extractFb2Title(sec.findElements('title').firstOrNull);
+        String combinedTitle = ownTitle;
+        if (parentBreadcrumb.isNotEmpty && ownTitle.isNotEmpty) {
+          if (!ownTitle.toLowerCase().contains(parentBreadcrumb.toLowerCase())) {
+            combinedTitle = '$parentBreadcrumb • $ownTitle';
           }
+        } else if (parentBreadcrumb.isNotEmpty && ownTitle.isEmpty) {
+          combinedTitle = parentBreadcrumb;
         }
 
-        final content = sanitizeReadingText(paragraphs.join('\n\n'));
-        if (content.isNotEmpty) {
-          chapters.add(BookChapter(
-            index: idx,
-            title: secTitle,
-            content: content,
-          ));
-          idx++;
+        final childSections = sec
+            .findElements('section')
+            .where((child) {
+              final cid = child.getAttribute('id')?.trim() ?? '';
+              return cid.isEmpty || !footnotes.containsKey(cid);
+            })
+            .toList();
+
+        final directParagraphs = <String>[];
+        _collectDirectFb2Blocks(sec, directParagraphs);
+
+        if (childSections.isNotEmpty) {
+          // If the volume/part wrapper has its own intro/epigraph paragraphs, emit ONLY those direct paragraphs
+          if (directParagraphs.isNotEmpty) {
+            appendChapterChunks(
+              combinedTitle.isNotEmpty ? combinedTitle : 'Раздел ${chapters.length + 1}',
+              directParagraphs,
+            );
+          }
+          final nextBreadcrumb = ownTitle.isNotEmpty ? ownTitle : parentBreadcrumb;
+          for (final childSec in childSections) {
+            walkSection(childSec, nextBreadcrumb);
+          }
+        } else {
+          appendChapterChunks(
+            combinedTitle.isNotEmpty ? combinedTitle : 'Глава ${chapters.length + 1}',
+            directParagraphs,
+          );
+        }
+      }
+
+      if (mainBodies.isNotEmpty) {
+        for (int bIdx = 0; bIdx < mainBodies.length; bIdx++) {
+          final body = mainBodies[bIdx];
+          final bodyTitle = _extractFb2Title(body.findElements('title').firstOrNull);
+          final topSections = body.findElements('section').toList();
+
+          final directBodyParagraphs = <String>[];
+          _collectDirectFb2Blocks(body, directBodyParagraphs);
+          if (directBodyParagraphs.isNotEmpty) {
+            final introTitle = bodyTitle.isNotEmpty
+                ? bodyTitle
+                : (mainBodies.length > 1 ? 'Том ${bIdx + 1}' : title);
+            appendChapterChunks(introTitle, directBodyParagraphs);
+          }
+
+          for (final sec in topSections) {
+            walkSection(sec, bodyTitle);
+          }
+        }
+      } else {
+        for (final sec in xml.findElements('section')) {
+          walkSection(sec, '');
         }
       }
 
       if (chapters.isEmpty) {
-        final body = mainBody?.innerText ?? xml.findAllElements('body').firstOrNull?.innerText ?? '';
-        final content = sanitizeReadingText(body);
-        chapters.add(BookChapter(
-          index: 0,
-          title: 'Начало книги',
-          content: content.isNotEmpty ? content : 'Пустой документ FB2',
-        ));
+        final fallbackBody = mainBodies.isNotEmpty ? mainBodies.first.innerText : (xml.findAllElements('body').firstOrNull?.innerText ?? '');
+        final content = sanitizeReadingText(fallbackBody);
+        if (content.isNotEmpty) {
+          for (final piece in _splitOversizedTextChunk(title, content)) {
+            chapters.add(BookChapter(
+              index: chapters.length,
+              title: piece.$1,
+              content: piece.$2,
+            ));
+          }
+        } else {
+          chapters.add(BookChapter(
+            index: 0,
+            title: 'Начало книги',
+            content: 'Пустой документ FB2',
+          ));
+        }
       }
 
       return BookParsedData(

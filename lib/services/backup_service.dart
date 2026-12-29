@@ -20,41 +20,52 @@ class BackupService {
       final highlights = await db.query('highlights');
       final settings = await db.query('settings');
       final readingSessions = await db.query('reading_sessions');
+      final completedChapters = await db.query('completed_chapters');
+      final vocabulary = await db.query('vocabulary');
 
       final backupData = {
-        'version': 1,
+        'version': 2,
         'appName': 'LiReader',
         'exportedAt': DateTime.now().toIso8601String(),
         'booksCount': books.length,
         'sessionsCount': readingSessions.length,
+        'vocabularyCount': vocabulary.length,
         'books': books,
         'shelves': shelves,
         'highlights': highlights,
         'settings': settings,
         'reading_sessions': readingSessions,
+        'completed_chapters': completedChapters,
+        'vocabulary': vocabulary,
       };
 
       final jsonString = const JsonEncoder.withIndent('  ').convert(backupData);
 
-      // Save file to Downloads or Documents
+      // Save file to Downloads or fallback to Documents directory on scoped storage
       String? savedPath;
-      try {
-        Directory? targetDir;
-        if (Platform.isAndroid) {
-          final downloadDir = Directory('/storage/emulated/0/Download');
-          if (await downloadDir.exists()) {
-            targetDir = downloadDir;
-          }
-        }
-        targetDir ??= await getDownloadsDirectory() ?? await getApplicationDocumentsDirectory();
+      final now = DateTime.now();
+      final timestamp = '${now.year}_${now.month.toString().padLeft(2, '0')}_${now.day.toString().padLeft(2, '0')}_${now.hour.toString().padLeft(2, '0')}${now.minute.toString().padLeft(2, '0')}';
+      final fileName = 'LiReader_Backup_$timestamp.json';
 
-        final now = DateTime.now();
-        final timestamp = '${now.year}_${now.month.toString().padLeft(2, '0')}_${now.day.toString().padLeft(2, '0')}_${now.hour.toString().padLeft(2, '0')}${now.minute.toString().padLeft(2, '0')}';
-        final file = File('${targetDir.path}/LiReader_Backup_$timestamp.json');
-        await file.writeAsString(jsonString);
-        savedPath = file.path;
-      } catch (e) {
-        debugPrint('File write error: $e');
+      final candidateDirs = <Directory>[];
+      if (Platform.isAndroid) {
+        candidateDirs.add(Directory('/storage/emulated/0/Download'));
+      }
+      final dlDir = await getDownloadsDirectory();
+      if (dlDir != null) candidateDirs.add(dlDir);
+      candidateDirs.add(await getApplicationDocumentsDirectory());
+
+      for (final dir in candidateDirs) {
+        try {
+          if (await dir.exists()) {
+            final file = File('${dir.path}/$fileName');
+            await file.writeAsString(jsonString);
+            savedPath = file.path;
+            break;
+          }
+        } catch (e) {
+          debugPrint('Backup write candidate failed (${dir.path}): $e');
+        }
       }
 
       if (context.mounted) {
@@ -112,8 +123,12 @@ class BackupService {
       int shelvesCount = 0;
       int highlightsCount = 0;
       int sessionsCount = 0;
+      int vocabularyCount = 0;
 
       await db.transaction((txn) async {
+        final existingBookRows = await txn.query('books', columns: ['id']);
+        final validBookIds = existingBookRows.map((r) => r['id'] as String).toSet();
+
         // 1. Shelves
         if (data['shelves'] is List) {
           for (final item in data['shelves']) {
@@ -129,17 +144,22 @@ class BackupService {
           for (final item in data['books']) {
             if (item is Map<String, dynamic>) {
               await txn.insert('books', item, conflictAlgorithm: ConflictAlgorithm.replace);
+              final id = item['id'] as String?;
+              if (id != null) validBookIds.add(id);
               booksCount++;
             }
           }
         }
 
-        // 3. Highlights
+        // 3. Highlights (guarded against orphan foreign keys)
         if (data['highlights'] is List) {
           for (final item in data['highlights']) {
             if (item is Map<String, dynamic>) {
-              await txn.insert('highlights', item, conflictAlgorithm: ConflictAlgorithm.replace);
-              highlightsCount++;
+              final bId = item['bookId'] as String?;
+              if (bId != null && validBookIds.contains(bId)) {
+                await txn.insert('highlights', item, conflictAlgorithm: ConflictAlgorithm.replace);
+                highlightsCount++;
+              }
             }
           }
         }
@@ -154,7 +174,26 @@ class BackupService {
           }
         }
 
-        // 5. Settings
+        // 5. Completed Chapters
+        if (data['completed_chapters'] is List) {
+          for (final item in data['completed_chapters']) {
+            if (item is Map<String, dynamic>) {
+              await txn.insert('completed_chapters', item, conflictAlgorithm: ConflictAlgorithm.ignore);
+            }
+          }
+        }
+
+        // 6. Vocabulary
+        if (data['vocabulary'] is List) {
+          for (final item in data['vocabulary']) {
+            if (item is Map<String, dynamic>) {
+              await txn.insert('vocabulary', item, conflictAlgorithm: ConflictAlgorithm.replace);
+              vocabularyCount++;
+            }
+          }
+        }
+
+        // 7. Settings
         if (data['settings'] is List) {
           for (final item in data['settings']) {
             if (item is Map<String, dynamic>) {
@@ -186,7 +225,8 @@ class BackupService {
                 '• Книг: $booksCount\n'
                 '• Полок: $shelvesCount\n'
                 '• Сессий статистики: $sessionsCount\n'
-                '• Заметок: $highlightsCount',
+                '• Заметок: $highlightsCount\n'
+                '• Слов словаря: $vocabularyCount',
                 style: const TextStyle(height: 1.5),
               ),
               actions: [

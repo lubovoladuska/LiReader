@@ -44,11 +44,36 @@ class DatabaseHelper {
     return await databaseFactory.openDatabase(
       path,
       options: OpenDatabaseOptions(
-        version: 6,
+        version: 7,
+        onConfigure: (db) async {
+          await db.execute('PRAGMA foreign_keys = ON');
+        },
         onCreate: _createDB,
         onUpgrade: _upgradeDB,
       ),
     );
+  }
+
+  /// Opens an isolated database instance (e.g. `:memory:`) for unit tests.
+  @visibleForTesting
+  static Future<Database> openTestDatabase() async {
+    sqfliteFfiInit();
+    return databaseFactoryFfi.openDatabase(
+      inMemoryDatabasePath,
+      options: OpenDatabaseOptions(
+        version: 7,
+        onConfigure: (db) async {
+          await db.execute('PRAGMA foreign_keys = ON');
+        },
+        onCreate: instance._createDB,
+        onUpgrade: instance._upgradeDB,
+      ),
+    );
+  }
+
+  @visibleForTesting
+  static void setTestDatabase(Database? db) {
+    _database = db;
   }
 
   Future<void> _createDB(Database db, int version) async {
@@ -108,8 +133,7 @@ class DatabaseHelper {
         durationSeconds INTEGER NOT NULL,
         wordsRead INTEGER NOT NULL,
         pagesRead INTEGER NOT NULL,
-        timestamp INTEGER NOT NULL,
-        FOREIGN KEY (bookId) REFERENCES books (id) ON DELETE CASCADE
+        timestamp INTEGER NOT NULL
       )
     ''');
 
@@ -139,12 +163,25 @@ class DatabaseHelper {
         addedAt TEXT NOT NULL
       )
     ''');
+
+    await _ensureIndexes(db);
+  }
+
+  Future<void> _ensureIndexes(Database db) async {
+    await db.execute('CREATE INDEX IF NOT EXISTS idx_highlights_bookId ON highlights(bookId)');
+    await db.execute('CREATE INDEX IF NOT EXISTS idx_reading_sessions_date ON reading_sessions(date)');
+    await db.execute('CREATE INDEX IF NOT EXISTS idx_reading_sessions_bookId ON reading_sessions(bookId)');
+    await db.execute('CREATE INDEX IF NOT EXISTS idx_completed_chapters_bookId ON completed_chapters(bookId)');
+    await db.execute('CREATE INDEX IF NOT EXISTS idx_vocabulary_bookId ON vocabulary(bookId)');
+    await db.execute('CREATE INDEX IF NOT EXISTS idx_vocabulary_word_nocase ON vocabulary(word COLLATE NOCASE)');
   }
 
   Future<void> _upgradeDB(Database db, int oldVersion, int newVersion) async {
     if (oldVersion < 2) {
       try {
         await db.execute('ALTER TABLE books ADD COLUMN shelfId TEXT');
+      } catch (_) {}
+      try {
         await db.execute('ALTER TABLE books ADD COLUMN isFavorite INTEGER NOT NULL DEFAULT 0');
       } catch (_) {}
       try {
@@ -217,6 +254,11 @@ class DatabaseHelper {
         ''');
       } catch (_) {}
     }
+    if (oldVersion < 7) {
+      try {
+        await _ensureIndexes(db);
+      } catch (_) {}
+    }
   }
 
   // Global Settings Storage
@@ -249,13 +291,21 @@ class DatabaseHelper {
     await db.insert('books', book.toMap(), conflictAlgorithm: ConflictAlgorithm.replace);
   }
 
-  Future<void> updateBookDetails(String id, {String? title, String? author, String? coverPath, String? filePath}) async {
+  Future<void> updateBookDetails(
+    String id, {
+    String? title,
+    String? author,
+    String? coverPath,
+    String? filePath,
+    int? totalChaptersOrPages,
+  }) async {
     final db = await database;
     final Map<String, dynamic> values = {};
     if (title != null) values['title'] = title;
     if (author != null) values['author'] = author;
     if (coverPath != null) values['coverPath'] = coverPath;
     if (filePath != null) values['filePath'] = filePath;
+    if (totalChaptersOrPages != null) values['totalChaptersOrPages'] = totalChaptersOrPages;
     if (values.isNotEmpty) {
       await db.update('books', values, where: 'id = ?', whereArgs: [id]);
     }
@@ -297,8 +347,13 @@ class DatabaseHelper {
 
   Future<void> deleteBook(String id) async {
     final db = await database;
-    await db.delete('books', where: 'id = ?', whereArgs: [id]);
-    await db.delete('highlights', where: 'bookId = ?', whereArgs: [id]);
+    await db.transaction((txn) async {
+      await txn.delete('highlights', where: 'bookId = ?', whereArgs: [id]);
+      await txn.delete('completed_chapters', where: 'bookId = ?', whereArgs: [id]);
+      // Preserve saved vocabulary words in global dictionary, detaching deleted bookId
+      await txn.update('vocabulary', {'bookId': null}, where: 'bookId = ?', whereArgs: [id]);
+      await txn.delete('books', where: 'id = ?', whereArgs: [id]);
+    });
   }
 
   // Shelves
@@ -315,8 +370,10 @@ class DatabaseHelper {
 
   Future<void> deleteShelf(String id) async {
     final db = await database;
-    await db.delete('shelves', where: 'id = ?', whereArgs: [id]);
-    await db.update('books', {'shelfId': null}, where: 'shelfId = ?', whereArgs: [id]);
+    await db.transaction((txn) async {
+      await txn.delete('shelves', where: 'id = ?', whereArgs: [id]);
+      await txn.update('books', {'shelfId': null}, where: 'shelfId = ?', whereArgs: [id]);
+    });
   }
 
   // Highlights
@@ -354,19 +411,19 @@ class DatabaseHelper {
 
   Future<bool> isWordSaved(String word, {String? bookId}) async {
     final db = await database;
-    final cleanWord = word.trim().toLowerCase();
+    final cleanWord = word.trim();
     List<Map<String, dynamic>> res;
     if (bookId != null) {
       res = await db.query(
         'vocabulary',
-        where: 'LOWER(word) = ? AND bookId = ?',
+        where: 'word = ? COLLATE NOCASE AND bookId = ?',
         whereArgs: [cleanWord, bookId],
         limit: 1,
       );
     } else {
       res = await db.query(
         'vocabulary',
-        where: 'LOWER(word) = ?',
+        where: 'word = ? COLLATE NOCASE',
         whereArgs: [cleanWord],
         limit: 1,
       );
@@ -487,36 +544,53 @@ class DatabaseHelper {
 
   Future<void> clearReadingStats() async {
     final db = await database;
-    await db.delete('reading_sessions');
-    await db.delete('completed_chapters');
+    await db.transaction((txn) async {
+      await txn.delete('reading_sessions');
+      await txn.delete('completed_chapters');
+    });
+  }
+
+  static DateTime _parseUtcDate(String dateStr) {
+    final parts = dateStr.split('-');
+    if (parts.length == 3) {
+      final y = int.tryParse(parts[0]) ?? 1970;
+      final m = int.tryParse(parts[1]) ?? 1;
+      final d = int.tryParse(parts[2]) ?? 1;
+      return DateTime.utc(y, m, d);
+    }
+    final parsed = DateTime.parse(dateStr);
+    return DateTime.utc(parsed.year, parsed.month, parsed.day);
+  }
+
+  static String _formatDateYmd(DateTime d) {
+    return '${d.year.toString().padLeft(4, '0')}-${d.month.toString().padLeft(2, '0')}-${d.day.toString().padLeft(2, '0')}';
   }
 
   Future<ReadingPeriodStats> getReadingStats({String period = 'week'}) async {
     final db = await database;
     final now = DateTime.now();
-    final todayStr = '${now.year.toString().padLeft(4, '0')}-${now.month.toString().padLeft(2, '0')}-${now.day.toString().padLeft(2, '0')}';
+    final todayUtc = DateTime.utc(now.year, now.month, now.day);
+    final todayStr = _formatDateYmd(todayUtc);
 
-    // 1. Calculate streak metrics from all sessions history
+    // 1. Calculate streak metrics from all sessions history (in UTC to avoid DST off-by-one bugs)
     final distinctDatesRes = await db.rawQuery(
       'SELECT DISTINCT date FROM reading_sessions WHERE durationSeconds >= 30 ORDER BY date DESC'
     );
-    final distinctDateStrs = distinctDatesRes.map((r) => r['date'] as String).toList();
-    
+    final distinctDateSet = distinctDatesRes.map((r) => r['date'] as String).toSet();
+
     int currentStreak = 0;
     int bestStreak = 0;
 
-    if (distinctDateStrs.isNotEmpty) {
-      final nowDay = DateTime(now.year, now.month, now.day);
-      final todayDateStr = todayStr;
-      final yesterday = nowDay.subtract(const Duration(days: 1));
-      final yesterdayStr = '${yesterday.year.toString().padLeft(4, '0')}-${yesterday.month.toString().padLeft(2, '0')}-${yesterday.day.toString().padLeft(2, '0')}';
+    if (distinctDateSet.isNotEmpty) {
+      final yesterdayUtc = todayUtc.subtract(const Duration(days: 1));
+      final yesterdayStr = _formatDateYmd(yesterdayUtc);
 
       // Current streak check
-      if (distinctDateStrs.contains(todayDateStr) || distinctDateStrs.contains(yesterdayStr)) {
-        var checkDate = distinctDateStrs.contains(todayDateStr) ? nowDay : yesterday;
+      if (distinctDateSet.contains(todayStr) || distinctDateSet.contains(yesterdayStr)) {
+        var checkDate = distinctDateSet.contains(todayStr) ? todayUtc : yesterdayUtc;
         while (true) {
-          final s = '${checkDate.year.toString().padLeft(4, '0')}-${checkDate.month.toString().padLeft(2, '0')}-${checkDate.day.toString().padLeft(2, '0')}';
-          if (distinctDateStrs.contains(s)) {
+          final s = _formatDateYmd(checkDate);
+          if (distinctDateSet.contains(s)) {
             currentStreak++;
             checkDate = checkDate.subtract(const Duration(days: 1));
           } else {
@@ -525,8 +599,8 @@ class DatabaseHelper {
         }
       }
 
-      // Best streak calculation
-      final sortedAscDates = distinctDateStrs.map((s) => DateTime.parse(s)).toList()..sort();
+      // Best streak calculation using exact UTC calendar days
+      final sortedAscDates = distinctDateSet.map(_parseUtcDate).toList()..sort();
       if (sortedAscDates.isNotEmpty) {
         int tempStreak = 1;
         bestStreak = 1;

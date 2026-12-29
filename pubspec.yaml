@@ -1,5 +1,5 @@
 name: lireader
-description: "A new Flutter project."
+description: "LiReader — эстетичная оффлайн-читалка для души (EPUB, FB2, PDF, TXT, CBZ)."
 # The following line prevents the package from being accidentally published to
 # pub.dev using `flutter pub publish`. This is preferred for private packages.
 publish_to: 'none' # Remove this line if you wish to publish to pub.dev
@@ -45,8 +45,6 @@ dependencies:
   url_launcher: ^6.3.2
   archive: ^3.6.1
   pdfrx: ^1.3.5
-  flutter_html: ^3.0.0
-  epub_view: ^3.3.0
   xml: ^6.6.1
   path_provider_windows: 2.3.0
   package_info_plus: ^9.0.1

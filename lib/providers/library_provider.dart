@@ -238,11 +238,21 @@ class LibraryProvider extends ChangeNotifier {
 
   Future<void> updateProgress(String bookId, int chapter, double scrollProgress) async {
     await _dbHelper.updateBookProgress(bookId, chapter, scrollProgress);
+    syncProgressInMemory(bookId, chapter, scrollProgress);
+  }
+
+  void syncProgressInMemory(
+    String bookId,
+    int chapter,
+    double scrollProgress, {
+    int? totalChaptersOrPages,
+  }) {
     final idx = _books.indexWhere((b) => b.id == bookId);
     if (idx != -1) {
       _books[idx] = _books[idx].copyWith(
         currentChapterOrPage: chapter,
         scrollProgress: scrollProgress,
+        totalChaptersOrPages: totalChaptersOrPages,
         lastReadAt: DateTime.now(),
       );
       notifyListeners();

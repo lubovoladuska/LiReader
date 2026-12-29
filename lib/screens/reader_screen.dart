@@ -31,19 +31,43 @@ class ReaderScreen extends StatefulWidget {
   State<ReaderScreen> createState() => _ReaderScreenState();
 }
 
-class _ReaderScreenState extends State<ReaderScreen> {
+class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver {
   final GlobalKey<ScaffoldState> _scaffoldKey = GlobalKey<ScaffoldState>();
   final GlobalKey<ComicViewerState> _comicViewerKey = GlobalKey<ComicViewerState>();
   late PageController _pageController;
+  late ReaderProvider _readerProvider;
   Timer? _clockTimer;
-  String _currentTimeString = '';
+  final ValueNotifier<String> _currentTimeNotifier = ValueNotifier<String>('');
+  bool? _lastSystemUiMenuVisible;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _pageController = PageController(initialPage: widget.book.currentChapterOrPage);
+    _readerProvider = ReaderProvider(
+      book: widget.book,
+      onProgressSynced: (chapterIndex, scrollProgress, {totalChaptersOrPages}) {
+        if (!mounted) return;
+        context.read<LibraryProvider>().syncProgressInMemory(
+              widget.book.id,
+              chapterIndex,
+              scrollProgress,
+              totalChaptersOrPages: totalChaptersOrPages,
+            );
+      },
+    );
     _updateTime();
     _clockTimer = Timer.periodic(const Duration(seconds: 30), (_) => _updateTime());
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.inactive ||
+        state == AppLifecycleState.detached) {
+      _readerProvider.flushPendingState();
+    }
   }
 
   void _updateTime() {
@@ -51,24 +75,26 @@ class _ReaderScreenState extends State<ReaderScreen> {
     final hour = now.hour.toString().padLeft(2, '0');
     final minute = now.minute.toString().padLeft(2, '0');
     final newTime = '$hour:$minute';
-    if (_currentTimeString != newTime && mounted) {
-      setState(() {
-        _currentTimeString = newTime;
-      });
+    if (_currentTimeNotifier.value != newTime) {
+      _currentTimeNotifier.value = newTime;
     }
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _clockTimer?.cancel();
+    _currentTimeNotifier.dispose();
+    _readerProvider.dispose();
     AmbientSoundService.instance.stop();
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
     _pageController.dispose();
     super.dispose();
   }
 
-
   void _updateSystemUI(bool isMenuVisible) {
+    if (_lastSystemUiMenuVisible == isMenuVisible) return;
+    _lastSystemUiMenuVisible = isMenuVisible;
     if (isMenuVisible) {
       SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
     } else {
@@ -76,16 +102,14 @@ class _ReaderScreenState extends State<ReaderScreen> {
     }
   }
 
-
   void _onPageChanged(int index, ReaderProvider reader) {
     if (reader.currentChapterIndex != index) {
-      final wasPlayingOrPaused = TtsService.instance.isPlaying || TtsService.instance.isPaused;
+      final wasPlaying = TtsService.instance.isPlaying;
       reader.setChapter(index);
-      if (wasPlayingOrPaused) {
+      if (wasPlaying) {
         reader.startTts(startParagraph: 0);
       }
     }
-    context.read<LibraryProvider>().updateProgress(widget.book.id, index, 0.0);
   }
 
   void _showThemeSettings(BuildContext context, ReaderProvider reader) {
@@ -136,8 +160,8 @@ class _ReaderScreenState extends State<ReaderScreen> {
 
   @override
   Widget build(BuildContext context) {
-    return ChangeNotifierProvider(
-      create: (_) => ReaderProvider(book: widget.book),
+    return ChangeNotifierProvider.value(
+      value: _readerProvider,
       child: Consumer<ReaderProvider>(
         builder: (context, reader, _) {
           if (reader.isLoading) {
@@ -470,16 +494,19 @@ class _ReaderScreenState extends State<ReaderScreen> {
                                   PopupMenuButton<String>(
                                     icon: const Icon(Icons.more_vert_rounded),
                                     tooltip: 'Ещё настройки',
-                                    onSelected: (val) {
+                                    onSelected: (val) async {
                                       switch (val) {
                                         case 'toc':
-                                          showDialog<int>(
+                                          final selected = await showDialog<int>(
                                             context: context,
                                             builder: (ctx) => ChangeNotifierProvider.value(
                                               value: reader,
                                               child: const ChapterPickerDialog(),
                                             ),
                                           );
+                                          if (selected != null && widget.book.format != BookFormat.pdf) {
+                                            _pageController.jumpToPage(selected);
+                                          }
                                           break;
                                         case 'wallpaper':
                                           WallpaperCustomizationScreen.show(context, reader);
@@ -899,7 +926,7 @@ class _ReaderScreenState extends State<ReaderScreen> {
                           ),
                         ),
 
-                      // Subtle Reading Status Bar at bottom
+                      // Subtle Reading Status Bar at bottom (updates via ValueListenable without rebuilding screen)
                       if (widget.book.format != BookFormat.pdf)
                         Positioned(
                           left: 0,
@@ -909,51 +936,48 @@ class _ReaderScreenState extends State<ReaderScreen> {
                             child: SafeArea(
                               child: Container(
                                 padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 6),
-                                child: Row(
-                                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                                  children: [
-                                    // Current chapter info & chapter progress %
-                                    Text(
-                                      isComic
-                                          ? 'Стр. ${reader.currentChapterIndex + 1} из ${chapters.length} • ${((reader.currentChapterIndex + 1) / (chapters.isEmpty ? 1 : chapters.length) * 100).toInt()}%'
-                                          : (chapters.isNotEmpty
-                                              ? 'Гл. ${reader.currentChapterIndex + 1} из ${chapters.length} • ${(reader.chapterScrollProgress * 100).toInt()}%'
-                                              : '${(reader.chapterScrollProgress * 100).toInt()}%'),
-                                      style: TextStyle(
-                                        fontSize: 11,
-                                        fontWeight: FontWeight.w600,
-                                        color: reader.themeSettings.activeText.withValues(alpha: 0.45),
-                                        letterSpacing: 0.2,
-                                      ),
-                                    ),
-
-                                    // Total book progress & Current local time
-                                    Row(
-                                      mainAxisSize: MainAxisSize.min,
+                                child: ValueListenableBuilder<double>(
+                                  valueListenable: reader.scrollProgressNotifier,
+                                  builder: (context, liveScrollProgress, _) {
+                                    final statusStyle = TextStyle(
+                                      fontSize: 11,
+                                      fontWeight: FontWeight.w600,
+                                      color: reader.themeSettings.activeText.withValues(alpha: 0.45),
+                                      letterSpacing: 0.2,
+                                    );
+                                    return Row(
+                                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
                                       children: [
-                                        if (chapters.isNotEmpty) ...[
-                                          Text(
-                                            'Книга: ${(((reader.currentChapterIndex + reader.chapterScrollProgress) / chapters.length) * 100).clamp(0, 100).toInt()}%',
-                                            style: TextStyle(
-                                              fontSize: 11,
-                                              fontWeight: FontWeight.w600,
-                                              color: reader.themeSettings.activeText.withValues(alpha: 0.45),
+                                        Text(
+                                          isComic
+                                              ? 'Стр. ${reader.currentChapterIndex + 1} из ${chapters.length} • ${((reader.currentChapterIndex + 1) / (chapters.isEmpty ? 1 : chapters.length) * 100).toInt()}%'
+                                              : (chapters.isNotEmpty
+                                                  ? 'Гл. ${reader.currentChapterIndex + 1} из ${chapters.length} • ${(liveScrollProgress * 100).toInt()}%'
+                                                  : '${(liveScrollProgress * 100).toInt()}%'),
+                                          style: statusStyle,
+                                        ),
+                                        Row(
+                                          mainAxisSize: MainAxisSize.min,
+                                          children: [
+                                            if (chapters.isNotEmpty) ...[
+                                              Text(
+                                                'Книга: ${(((reader.currentChapterIndex + (isComic ? 1.0 : liveScrollProgress)) / chapters.length) * 100).clamp(0, 100).toInt()}%',
+                                                style: statusStyle,
+                                              ),
+                                              const SizedBox(width: 10),
+                                            ],
+                                            ValueListenableBuilder<String>(
+                                              valueListenable: _currentTimeNotifier,
+                                              builder: (context, timeStr, _) {
+                                                if (timeStr.isEmpty) return const SizedBox.shrink();
+                                                return Text(timeStr, style: statusStyle);
+                                              },
                                             ),
-                                          ),
-                                          const SizedBox(width: 10),
-                                        ],
-                                        if (_currentTimeString.isNotEmpty)
-                                          Text(
-                                            _currentTimeString,
-                                            style: TextStyle(
-                                              fontSize: 11,
-                                              fontWeight: FontWeight.w600,
-                                              color: reader.themeSettings.activeText.withValues(alpha: 0.45),
-                                            ),
-                                          ),
+                                          ],
+                                        ),
                                       ],
-                                    ),
-                                  ],
+                                    );
+                                  },
                                 ),
                               ),
                             ),

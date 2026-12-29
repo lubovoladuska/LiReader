@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:path/path.dart' as p;
@@ -14,11 +15,19 @@ import '../services/book_parser_service.dart';
 import '../services/database_helper.dart';
 import '../services/tts_service.dart';
 
+typedef ReaderProgressSyncCallback = void Function(
+  int chapterIndex,
+  double scrollProgress, {
+  int? totalChaptersOrPages,
+});
+
 class ReaderProvider extends ChangeNotifier {
   final BookItem book;
+  final ReaderProgressSyncCallback? onProgressSynced;
   final DatabaseHelper _dbHelper = DatabaseHelper.instance;
   static const _uuid = Uuid();
 
+  bool _isDisposed = false;
   bool _isLoading = true;
   BookParsedData? _parsedData;
   int _currentChapterIndex = 0;
@@ -28,12 +37,28 @@ class ReaderProvider extends ChangeNotifier {
   List<VocabularyItem> _vocabulary = [];
   ReaderThemeSettings _themeSettings = const ReaderThemeSettings();
 
+  /// Lightweight notifier for bottom status bar % updates without rebuilding the chapter tree.
+  final ValueNotifier<double> scrollProgressNotifier = ValueNotifier<double>(0.0);
+
+  /// Emits incrementing search jump requests (`(chapterIndex, charOffset, token)`) so ChapterContentView scrolls to match.
+  final ValueNotifier<(int, int, int)?> searchJumpNotifier = ValueNotifier<(int, int, int)?>(null);
+  int _searchJumpToken = 0;
+
+  /// Remembers scroll progress (fractional 0.0..1.0, or legacy pixel > 1.0 on initial load) per chapter during session.
+  final Map<int, double> _chapterSavedProgress = {};
+  final Map<int, List<String>> _paragraphsCache = {};
+  final Map<int, int> _wordCountCache = {};
+
+  Timer? _progressDebounceTimer;
+  bool _hasUnsavedProgress = false;
+
   // --- Reading Session Tracking & Accuracy ---
   DateTime _sessionStartTime = DateTime.now();
   DateTime _lastUserActivityTime = DateTime.now();
   int _sessionWordsRead = 0;
   int _sessionPagesRead = 0;
   Set<int> _completedChapterIndices = {};
+  final Set<int> _markingChaptersInFlight = {};
   Timer? _sessionAutoFlushTimer;
 
   // --- In-Book Search ---
@@ -47,19 +72,48 @@ class ReaderProvider extends ChangeNotifier {
   int _sleepTimerRemainingSeconds = 0;
   VoidCallback? _onSleepTimerExpired;
 
-  ReaderProvider({required this.book}) {
+  ReaderProvider({
+    required this.book,
+    this.onProgressSynced,
+  }) {
     _currentChapterIndex = book.currentChapterOrPage;
+    if (book.scrollProgress > 0) {
+      _chapterSavedProgress[_currentChapterIndex] = book.scrollProgress;
+      if (book.scrollProgress <= 1.0) {
+        _chapterScrollProgress = book.scrollProgress;
+        scrollProgressNotifier.value = book.scrollProgress;
+      }
+    }
     _sessionStartTime = DateTime.now();
     _sessionAutoFlushTimer = Timer.periodic(const Duration(seconds: 45), (_) => _flushReadingSession());
     _init();
   }
 
+  void _safeNotifyListeners() {
+    if (!_isDisposed) {
+      notifyListeners();
+    }
+  }
+
+  /// Flushes debounced scroll progress and active reading session immediately (on pause / exit).
+  void flushPendingState() {
+    _progressDebounceTimer?.cancel();
+    _progressDebounceTimer = null;
+    if (_hasUnsavedProgress) {
+      _persistProgressNow();
+    }
+    _flushReadingSession();
+  }
+
   @override
   void dispose() {
+    _isDisposed = true;
     TtsService.instance.stop();
     _sessionAutoFlushTimer?.cancel();
     _sleepTimer?.cancel();
-    _flushReadingSession();
+    flushPendingState();
+    scrollProgressNotifier.dispose();
+    searchJumpNotifier.dispose();
     super.dispose();
   }
 
@@ -131,10 +185,13 @@ class ReaderProvider extends ChangeNotifier {
     _isLoading = true;
     _hasError = false;
     _errorMessage = null;
-    notifyListeners();
+    _paragraphsCache.clear();
+    _wordCountCache.clear();
+    _safeNotifyListeners();
     try {
       // 1. Immediately load persisted theme settings first so UI & background are ready
       final settingsJson = await _dbHelper.getSetting('reader_theme_settings');
+      if (_isDisposed) return;
       if (settingsJson != null) {
         try {
           final map = json.decode(settingsJson) as Map<String, dynamic>;
@@ -142,7 +199,6 @@ class ReaderProvider extends ChangeNotifier {
           if (settings.backgroundImagePath != null && !settings.isAssetBackground) {
             final bgFile = File(settings.backgroundImagePath!);
             if (!bgFile.existsSync()) {
-              // Quick check if a permanent custom wallpaper exists in LiReader/wallpapers/
               try {
                 final appDocsDir = await getApplicationDocumentsDirectory();
                 final wallpapersDir = Directory(p.join(appDocsDir.path, 'LiReader', 'wallpapers'));
@@ -151,13 +207,13 @@ class ReaderProvider extends ChangeNotifier {
                   if (files.isNotEmpty && files.first.existsSync()) {
                     settings = settings.copyWith(backgroundImagePath: files.first.path);
                   } else {
-                    settings = settings.copyWith(backgroundImagePath: null);
+                    settings = settings.copyWith(clearBackgroundImage: true);
                   }
                 } else {
-                  settings = settings.copyWith(backgroundImagePath: null);
+                  settings = settings.copyWith(clearBackgroundImage: true);
                 }
               } catch (_) {
-                settings = settings.copyWith(backgroundImagePath: null);
+                settings = settings.copyWith(clearBackgroundImage: true);
               }
             }
           }
@@ -172,6 +228,7 @@ class ReaderProvider extends ChangeNotifier {
         _dbHelper.getVocabularyItems(bookId: book.id),
         _dbHelper.getCompletedChapterIndices(book.id),
       ]);
+      if (_isDisposed) return;
 
       _parsedData = results[0] as BookParsedData;
       _highlights = results[1] as List<BookHighlight>;
@@ -182,13 +239,27 @@ class ReaderProvider extends ChangeNotifier {
       if (_currentChapterIndex >= totalChapters) {
         _currentChapterIndex = 0;
       }
+
+      // Auto-heal totalChaptersOrPages in DB & memory if updated parser discovered real chapter structure
+      if (book.format != BookFormat.pdf &&
+          _parsedData != null &&
+          _parsedData!.chapters.isNotEmpty &&
+          _parsedData!.chapters.length != book.totalChaptersOrPages) {
+        final realTotal = _parsedData!.chapters.length;
+        await _dbHelper.updateBookDetails(book.id, totalChaptersOrPages: realTotal);
+        onProgressSynced?.call(
+          _currentChapterIndex,
+          _chapterScrollProgress,
+          totalChaptersOrPages: realTotal,
+        );
+      }
     } catch (e) {
       debugPrint('Error initializing reader: $e');
       _hasError = true;
       _errorMessage = e.toString();
     } finally {
       _isLoading = false;
-      notifyListeners();
+      _safeNotifyListeners();
     }
   }
 
@@ -201,13 +272,13 @@ class ReaderProvider extends ChangeNotifier {
 
   void toggleMenu() {
     _isMenuVisible = !_isMenuVisible;
-    notifyListeners();
+    _safeNotifyListeners();
   }
 
   void setMenuVisible(bool visible) {
     if (_isMenuVisible != visible) {
       _isMenuVisible = visible;
-      notifyListeners();
+      _safeNotifyListeners();
     }
   }
 
@@ -215,52 +286,96 @@ class ReaderProvider extends ChangeNotifier {
     _lastUserActivityTime = DateTime.now();
   }
 
+  double getSavedChapterProgress(int chapterIndex) {
+    return _chapterSavedProgress[chapterIndex] ?? 0.0;
+  }
+
   int _getChapterWordCount(int chapterIndex) {
     if (_parsedData == null || chapterIndex < 0 || chapterIndex >= _parsedData!.chapters.length) {
       return 0;
     }
-    final content = _parsedData!.chapters[chapterIndex].content;
-    return content.split(RegExp(r'\s+')).where((s) => s.isNotEmpty).length;
+    return _wordCountCache.putIfAbsent(chapterIndex, () {
+      final content = _parsedData!.chapters[chapterIndex].content;
+      return RegExp(r'\S+').allMatches(content).length;
+    });
   }
 
   Future<void> _checkAndMarkChapterCompleted(int chapterIndex) async {
-    if (_completedChapterIndices.contains(chapterIndex)) return;
+    if (_completedChapterIndices.contains(chapterIndex) || _markingChaptersInFlight.contains(chapterIndex)) {
+      return;
+    }
     if (_parsedData == null || chapterIndex < 0 || chapterIndex >= _parsedData!.chapters.length) return;
 
-    final words = _getChapterWordCount(chapterIndex);
-    final success = await _dbHelper.markChapterCompleted(
-      bookId: book.id,
-      chapterIndex: chapterIndex,
-      wordsCount: words,
-    );
-    if (success) {
-      _completedChapterIndices.add(chapterIndex);
-      _sessionWordsRead += words;
-      _sessionPagesRead++;
+    _markingChaptersInFlight.add(chapterIndex);
+    try {
+      final words = _getChapterWordCount(chapterIndex);
+      final success = await _dbHelper.markChapterCompleted(
+        bookId: book.id,
+        chapterIndex: chapterIndex,
+        wordsCount: words,
+      );
+      if (success) {
+        _completedChapterIndices.add(chapterIndex);
+        _sessionWordsRead += words;
+        _sessionPagesRead++;
+      } else {
+        // Already existed in DB
+        _completedChapterIndices.add(chapterIndex);
+      }
+    } finally {
+      _markingChaptersInFlight.remove(chapterIndex);
     }
   }
 
-  void setChapter(int index) {
+  void _persistProgressNow() {
+    _hasUnsavedProgress = false;
+    _dbHelper.updateBookProgress(book.id, _currentChapterIndex, _chapterScrollProgress);
+    onProgressSynced?.call(_currentChapterIndex, _chapterScrollProgress);
+  }
+
+  void setChapter(int index, {bool resetChapterProgress = false}) {
     registerUserActivity();
     if (index >= 0 && index < totalChapters) {
+      if (_hasUnsavedProgress) {
+        _progressDebounceTimer?.cancel();
+        _persistProgressNow();
+      }
       if (index > _currentChapterIndex && _chapterScrollProgress >= 0.50) {
         _checkAndMarkChapterCompleted(_currentChapterIndex);
       }
       _currentChapterIndex = index;
-      _chapterScrollProgress = 0.0;
-      _dbHelper.updateBookProgress(book.id, index, 0.0);
-      notifyListeners();
+      if (resetChapterProgress) {
+        _chapterSavedProgress[index] = 0.0;
+      }
+      final saved = _chapterSavedProgress[index] ?? 0.0;
+      _chapterScrollProgress = saved <= 1.0 ? saved : 0.0;
+      scrollProgressNotifier.value = _chapterScrollProgress;
+      _dbHelper.updateBookProgress(book.id, index, _chapterScrollProgress);
+      onProgressSynced?.call(index, _chapterScrollProgress);
+      _safeNotifyListeners();
     }
   }
 
+  /// Updates scroll progress smoothly without triggering full widget tree rebuilds or per-frame SQLite writes.
   void saveScrollProgress(double offset, {double fractional = 0.0}) {
     registerUserActivity();
-    _chapterScrollProgress = fractional.clamp(0.0, 1.0);
+    final clamped = fractional.clamp(0.0, 1.0);
+    _chapterScrollProgress = clamped;
+    _chapterSavedProgress[_currentChapterIndex] = clamped;
+    if ((scrollProgressNotifier.value - clamped).abs() >= 0.002) {
+      scrollProgressNotifier.value = clamped;
+    }
     if (_chapterScrollProgress >= 0.92) {
       _checkAndMarkChapterCompleted(_currentChapterIndex);
     }
-    _dbHelper.updateBookProgress(book.id, _currentChapterIndex, offset);
-    notifyListeners();
+
+    _hasUnsavedProgress = true;
+    _progressDebounceTimer?.cancel();
+    _progressDebounceTimer = Timer(const Duration(milliseconds: 600), () {
+      if (!_isDisposed && _hasUnsavedProgress) {
+        _persistProgressNow();
+      }
+    });
   }
 
   // --- Reading Session Tracking & Idle Detection ---
@@ -298,49 +413,57 @@ class ReaderProvider extends ChangeNotifier {
       _searchResults = [];
       _currentSearchIndex = 0;
       _isSearching = false;
-      notifyListeners();
+      _safeNotifyListeners();
       return;
     }
 
     _isSearching = true;
-    notifyListeners();
+    _safeNotifyListeners();
 
-    final results = <SearchResultItem>[];
-    final lowerQuery = _searchQuery.toLowerCase();
+    final chaptersSnapshot = _parsedData!.chapters;
+    final querySnapshot = _searchQuery;
 
-    for (int chIdx = 0; chIdx < _parsedData!.chapters.length; chIdx++) {
-      final ch = _parsedData!.chapters[chIdx];
-      final text = ch.content;
-      final lowerText = text.toLowerCase();
-      int startIndex = 0;
+    final results = await Isolate.run(() {
+      final found = <SearchResultItem>[];
+      final lowerQuery = querySnapshot.toLowerCase();
 
-      while (startIndex < lowerText.length) {
-        final matchIdx = lowerText.indexOf(lowerQuery, startIndex);
-        if (matchIdx == -1) break;
+      for (int chIdx = 0; chIdx < chaptersSnapshot.length; chIdx++) {
+        final ch = chaptersSnapshot[chIdx];
+        final text = ch.content;
+        final lowerText = text.toLowerCase();
+        int startIndex = 0;
 
-        final beforeStart = (matchIdx - 35).clamp(0, text.length);
-        final afterEnd = (matchIdx + lowerQuery.length + 35).clamp(0, text.length);
+        while (startIndex < lowerText.length) {
+          final matchIdx = lowerText.indexOf(lowerQuery, startIndex);
+          if (matchIdx == -1) break;
 
-        final snippetBefore = (beforeStart > 0 ? '...' : '') +
-            text.substring(beforeStart, matchIdx).replaceAll('\n', ' ');
-        final matchedText = text.substring(matchIdx, matchIdx + lowerQuery.length);
-        final snippetAfter = text.substring(matchIdx + lowerQuery.length, afterEnd).replaceAll('\n', ' ') +
-            (afterEnd < text.length ? '...' : '');
+          final beforeStart = (matchIdx - 35).clamp(0, text.length);
+          final afterEnd = (matchIdx + lowerQuery.length + 35).clamp(0, text.length);
 
-        results.add(SearchResultItem(
-          chapterIndex: chIdx,
-          chapterTitle: ch.title.isNotEmpty ? ch.title : 'Глава ${chIdx + 1}',
-          matchCharOffset: matchIdx,
-          snippetBefore: snippetBefore,
-          matchedText: matchedText,
-          snippetAfter: snippetAfter,
-        ));
+          final snippetBefore = (beforeStart > 0 ? '...' : '') +
+              text.substring(beforeStart, matchIdx).replaceAll('\n', ' ');
+          final matchedText = text.substring(matchIdx, matchIdx + lowerQuery.length);
+          final snippetAfter = text.substring(matchIdx + lowerQuery.length, afterEnd).replaceAll('\n', ' ') +
+              (afterEnd < text.length ? '...' : '');
 
-        startIndex = matchIdx + lowerQuery.length;
-        if (results.length >= 200) break;
+          found.add(SearchResultItem(
+            chapterIndex: chIdx,
+            chapterTitle: ch.title.isNotEmpty ? ch.title : 'Глава ${chIdx + 1}',
+            matchCharOffset: matchIdx,
+            snippetBefore: snippetBefore,
+            matchedText: matchedText,
+            snippetAfter: snippetAfter,
+          ));
+
+          startIndex = matchIdx + lowerQuery.length;
+          if (found.length >= 200) break;
+        }
+        if (found.length >= 200) break;
       }
-      if (results.length >= 200) break;
-    }
+      return found;
+    });
+
+    if (_isDisposed) return;
 
     _searchResults = results;
     _currentSearchIndex = 0;
@@ -349,7 +472,7 @@ class ReaderProvider extends ChangeNotifier {
     if (results.isNotEmpty) {
       goToSearchResult(0);
     }
-    notifyListeners();
+    _safeNotifyListeners();
   }
 
   void nextSearchResult() {
@@ -370,9 +493,10 @@ class ReaderProvider extends ChangeNotifier {
       final target = _searchResults[index];
       if (target.chapterIndex != _currentChapterIndex) {
         setChapter(target.chapterIndex);
-      } else {
-        notifyListeners();
       }
+      _searchJumpToken++;
+      searchJumpNotifier.value = (target.chapterIndex, target.matchCharOffset, _searchJumpToken);
+      _safeNotifyListeners();
     }
   }
 
@@ -381,7 +505,8 @@ class ReaderProvider extends ChangeNotifier {
     _searchResults = [];
     _currentSearchIndex = 0;
     _isSearching = false;
-    notifyListeners();
+    searchJumpNotifier.value = null;
+    _safeNotifyListeners();
   }
 
   // --- Sleep Timer ---
@@ -390,18 +515,22 @@ class ReaderProvider extends ChangeNotifier {
     cancelSleepTimer();
     _sleepTimerRemainingSeconds = minutes * 60;
     _onSleepTimerExpired = onExpire;
-    notifyListeners();
+    _safeNotifyListeners();
 
     _sleepTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
+      if (_isDisposed) {
+        timer.cancel();
+        return;
+      }
       if (_sleepTimerRemainingSeconds <= 1) {
         timer.cancel();
         _sleepTimerRemainingSeconds = 0;
-        notifyListeners();
+        _safeNotifyListeners();
         _onSleepTimerExpired?.call();
       } else {
         _sleepTimerRemainingSeconds--;
-        if (_sleepTimerRemainingSeconds % 5 == 0) {
-          notifyListeners();
+        if (_sleepTimerRemainingSeconds % 15 == 0) {
+          _safeNotifyListeners();
         }
       }
     });
@@ -411,7 +540,7 @@ class ReaderProvider extends ChangeNotifier {
     _sleepTimer?.cancel();
     _sleepTimer = null;
     _sleepTimerRemainingSeconds = 0;
-    notifyListeners();
+    _safeNotifyListeners();
   }
 
   // --- Theme & Typography Settings ---
@@ -525,6 +654,7 @@ class ReaderProvider extends ChangeNotifier {
         final permanentFile = File(permanentPath);
 
         await sourceFile.copy(permanentFile.path);
+        if (_isDisposed) return false;
 
         // Start at 0 degrees so the image orientation matches gallery preview
         _themeSettings = _themeSettings.copyWith(
@@ -533,7 +663,7 @@ class ReaderProvider extends ChangeNotifier {
           backgroundRotation: 0,
         );
         _persistSettings();
-        notifyListeners();
+        _safeNotifyListeners();
         return true;
       }
     } catch (e) {
@@ -623,14 +753,16 @@ class ReaderProvider extends ChangeNotifier {
     );
 
     await _dbHelper.insertHighlight(highlight);
+    if (_isDisposed) return;
     _highlights.insert(0, highlight);
-    notifyListeners();
+    _safeNotifyListeners();
   }
 
   Future<void> deleteHighlight(String id) async {
     await _dbHelper.deleteHighlight(id);
+    if (_isDisposed) return;
     _highlights.removeWhere((h) => h.id == id);
-    notifyListeners();
+    _safeNotifyListeners();
   }
 
   // --- Vocabulary / Dictionary ---
@@ -659,15 +791,17 @@ class ReaderProvider extends ChangeNotifier {
     );
 
     await _dbHelper.insertVocabularyItem(item);
+    if (_isDisposed) return;
     _vocabulary.removeWhere((v) => v.word.toLowerCase() == word.trim().toLowerCase());
     _vocabulary.insert(0, item);
-    notifyListeners();
+    _safeNotifyListeners();
   }
 
   Future<void> removeVocabularyWord(String id) async {
     await _dbHelper.deleteVocabularyItem(id);
+    if (_isDisposed) return;
     _vocabulary.removeWhere((v) => v.id == id);
-    notifyListeners();
+    _safeNotifyListeners();
   }
 
   bool isWordInVocabulary(String word) {
@@ -679,21 +813,23 @@ class ReaderProvider extends ChangeNotifier {
 
   List<String> getChapterParagraphs(int chapterIndex) {
     if (_parsedData == null || chapterIndex < 0 || chapterIndex >= _parsedData!.chapters.length) {
-      return [];
+      return const [];
     }
-    final content = _parsedData!.chapters[chapterIndex].content;
-    final paragraphs = content
-        .split(RegExp(r'\n{2,}'))
-        .map((p) => p.trim())
-        .where((p) => p.isNotEmpty)
-        .toList();
-    if (paragraphs.isNotEmpty) return paragraphs;
+    return _paragraphsCache.putIfAbsent(chapterIndex, () {
+      final content = _parsedData!.chapters[chapterIndex].content;
+      final paragraphs = content
+          .split(RegExp(r'\n{2,}'))
+          .map((p) => p.trim())
+          .where((p) => p.isNotEmpty)
+          .toList();
+      if (paragraphs.isNotEmpty) return paragraphs;
 
-    return content
-        .split('\n')
-        .map((p) => p.trim())
-        .where((p) => p.isNotEmpty)
-        .toList();
+      return content
+          .split('\n')
+          .map((p) => p.trim())
+          .where((p) => p.isNotEmpty)
+          .toList();
+    });
   }
 
   void startTts({int startParagraph = 0}) {
@@ -704,17 +840,17 @@ class ReaderProvider extends ChangeNotifier {
       paragraphs,
       startIndex: startParagraph,
       onChapterFinished: () {
-        if (_currentChapterIndex + 1 < totalChapters) {
-          setChapter(_currentChapterIndex + 1);
+        if (!_isDisposed && _currentChapterIndex + 1 < totalChapters) {
+          setChapter(_currentChapterIndex + 1, resetChapterProgress: true);
           startTts(startParagraph: 0);
         }
       },
     );
-    notifyListeners();
+    _safeNotifyListeners();
   }
 
   void stopTts() {
     TtsService.instance.stop();
-    notifyListeners();
+    _safeNotifyListeners();
   }
 }

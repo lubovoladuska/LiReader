@@ -38,7 +38,34 @@ class ChapterContentView extends StatefulWidget {
 
 class _ChapterContentViewState extends State<ChapterContentView> {
   final ScrollController _scrollController = ScrollController();
+  final List<TapGestureRecognizer> _gestureRecognizers = [];
   DateTime _lastTapTime = DateTime.fromMillisecondsSinceEpoch(0);
+  late final ReaderProvider _reader;
+
+  String? _cachedRawContent;
+  String _cachedSanitizedContent = '';
+  int _lastHandledSearchToken = -1;
+
+  String _getSanitizedContent() {
+    if (_cachedRawContent != widget.content) {
+      _cachedRawContent = widget.content;
+      _cachedSanitizedContent = BookParserService.sanitizeReadingText(widget.content);
+    }
+    return _cachedSanitizedContent;
+  }
+
+  TapGestureRecognizer _createRecognizer(VoidCallback onTap) {
+    final recognizer = TapGestureRecognizer()..onTap = onTap;
+    _gestureRecognizers.add(recognizer);
+    return recognizer;
+  }
+
+  void _disposeRecognizers() {
+    for (final r in _gestureRecognizers) {
+      r.dispose();
+    }
+    _gestureRecognizers.clear();
+  }
 
   void _handleTap(ReaderProvider reader) {
     reader.registerUserActivity();
@@ -52,46 +79,86 @@ class _ChapterContentViewState extends State<ChapterContentView> {
   @override
   void initState() {
     super.initState();
+    _reader = context.read<ReaderProvider>();
     _scrollController.addListener(_onScroll);
     TtsService.instance.currentParagraphNotifier.addListener(_onTtsParagraphChanged);
+    _reader.searchJumpNotifier.addListener(_onSearchJumpRequested);
 
-    // Restore scroll position after layout
+    // Restore scroll position or jump to active search result after layout
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) return;
-      final reader = context.read<ReaderProvider>();
-      if (reader.book.currentChapterOrPage == widget.chapterIndex && reader.book.scrollProgress > 0) {
-        if (_scrollController.hasClients) {
-          final max = _scrollController.position.maxScrollExtent;
-          final target = reader.book.scrollProgress.clamp(0.0, max);
+      if (!mounted || !_scrollController.hasClients) return;
+      final jump = _reader.searchJumpNotifier.value;
+      if (jump != null && jump.$1 == widget.chapterIndex) {
+        _lastHandledSearchToken = jump.$3;
+        _scrollToCharOffset(jump.$2, animate: false);
+        return;
+      }
+
+      final saved = _reader.getSavedChapterProgress(widget.chapterIndex);
+      if (saved > 0) {
+        final max = _scrollController.position.maxScrollExtent;
+        if (max > 0) {
+          final target = saved <= 1.0 ? (saved * max).clamp(0.0, max) : saved.clamp(0.0, max);
           _scrollController.jumpTo(target);
         }
       }
     });
   }
 
+  void _onSearchJumpRequested() {
+    if (!mounted || !_scrollController.hasClients) return;
+    final jump = _reader.searchJumpNotifier.value;
+    if (jump == null || jump.$1 != widget.chapterIndex || jump.$3 == _lastHandledSearchToken) {
+      return;
+    }
+    _lastHandledSearchToken = jump.$3;
+    _scrollToCharOffset(jump.$2, animate: true);
+  }
+
+  void _scrollToCharOffset(int charOffset, {required bool animate}) {
+    final sanitized = _getSanitizedContent();
+    if (sanitized.isEmpty || !_scrollController.hasClients) return;
+    final max = _scrollController.position.maxScrollExtent;
+    if (max <= 0) return;
+
+    final frac = (charOffset / sanitized.length).clamp(0.0, 1.0);
+    // Position slightly above middle of viewport for comfortable reading context
+    final viewport = _scrollController.position.viewportDimension;
+    final rawTarget = (frac * (max + viewport * 0.6)) - viewport * 0.25;
+    final target = rawTarget.clamp(0.0, max);
+
+    if (animate) {
+      _scrollController.animateTo(
+        target,
+        duration: const Duration(milliseconds: 320),
+        curve: Curves.easeOutCubic,
+      );
+    } else {
+      _scrollController.jumpTo(target);
+    }
+  }
+
   void _onScroll() {
     if (_scrollController.hasClients) {
-      final reader = context.read<ReaderProvider>();
-      if (reader.currentChapterIndex == widget.chapterIndex) {
+      if (_reader.currentChapterIndex == widget.chapterIndex) {
         final max = _scrollController.position.maxScrollExtent;
         final frac = max > 0 ? (_scrollController.offset / max).clamp(0.0, 1.0) : 1.0;
-        reader.saveScrollProgress(_scrollController.offset, fractional: frac);
+        _reader.saveScrollProgress(_scrollController.offset, fractional: frac);
       }
     }
   }
 
   void _onTtsParagraphChanged() {
     if (!mounted || !_scrollController.hasClients) return;
-    final reader = context.read<ReaderProvider>();
-    if (reader.currentChapterIndex != widget.chapterIndex) return;
+    if (_reader.currentChapterIndex != widget.chapterIndex) return;
 
     final currentPIdx = TtsService.instance.currentParagraphIndex;
     if (currentPIdx < 0) return;
 
-    final paragraphs = reader.getChapterParagraphs(widget.chapterIndex);
+    final paragraphs = _reader.getChapterParagraphs(widget.chapterIndex);
     if (currentPIdx >= paragraphs.length) return;
 
-    final sanitized = BookParserService.sanitizeReadingText(widget.content);
+    final sanitized = _getSanitizedContent();
     final targetP = paragraphs[currentPIdx];
     final foundIdx = sanitized.indexOf(targetP);
     if (foundIdx != -1 && sanitized.isNotEmpty) {
@@ -108,9 +175,11 @@ class _ChapterContentViewState extends State<ChapterContentView> {
 
   @override
   void dispose() {
+    _reader.searchJumpNotifier.removeListener(_onSearchJumpRequested);
     TtsService.instance.currentParagraphNotifier.removeListener(_onTtsParagraphChanged);
     _scrollController.removeListener(_onScroll);
     _scrollController.dispose();
+    _disposeRecognizers();
     super.dispose();
   }
 
@@ -352,16 +421,15 @@ class _ChapterContentViewState extends State<ChapterContentView> {
             color: AppTheme.primaryPinkDark,
             fontWeight: FontWeight.bold,
           ),
-          recognizer: TapGestureRecognizer()
-            ..onTap = () {
-              SmartFootnoteSheet.show(
-                context,
-                title: 'Сноска \$marker',
-                content: fnContent,
-                backgroundColor: reader.themeSettings.activeBackground,
-                textColor: reader.themeSettings.activeText,
-              );
-            },
+          recognizer: _createRecognizer(() {
+            SmartFootnoteSheet.show(
+              context,
+              title: 'Сноска $marker',
+              content: fnContent,
+              backgroundColor: reader.themeSettings.activeBackground,
+              textColor: reader.themeSettings.activeText,
+            );
+          }),
         ));
 
         cursor = m.end;
@@ -386,6 +454,8 @@ class _ChapterContentViewState extends State<ChapterContentView> {
     ReaderProvider reader, {
     int activeTtsParagraphIndex = -1,
   }) {
+    _disposeRecognizers();
+
     int ttsStart = -1;
     int ttsEnd = -1;
     final isTtsOnThisChapter = (TtsService.instance.isPlaying || TtsService.instance.isPaused) &&
@@ -404,7 +474,21 @@ class _ChapterContentViewState extends State<ChapterContentView> {
       }
     }
 
-    if (highlights.isEmpty && ttsStart == -1) {
+    int searchStart = -1;
+    int searchEnd = -1;
+    final activeSearch = reader.currentSearchResult;
+    if (activeSearch != null &&
+        activeSearch.chapterIndex == widget.chapterIndex &&
+        reader.searchQuery.isNotEmpty) {
+      final offset = activeSearch.matchCharOffset;
+      final end = offset + reader.searchQuery.length;
+      if (offset >= 0 && end <= fullText.length) {
+        searchStart = offset;
+        searchEnd = end;
+      }
+    }
+
+    if (highlights.isEmpty && ttsStart == -1 && searchStart == -1) {
       return _buildFootnoteAwareSpans(fullText, baseTextColor, reader, context);
     }
 
@@ -425,6 +509,21 @@ class _ChapterContentViewState extends State<ChapterContentView> {
         ));
         searchFrom = found + h.selectedText.length;
       }
+    }
+
+    if (searchStart != -1 && searchEnd > searchStart) {
+      intervals.add(_HighlightInterval(
+        start: searchStart,
+        end: searchEnd,
+        highlight: BookHighlight(
+          id: 'search_active_highlight',
+          bookId: reader.book.id,
+          chapterIndex: widget.chapterIndex,
+          selectedText: fullText.substring(searchStart, searchEnd),
+          colorValue: 0x80FFB300,
+          createdAt: DateTime.now(),
+        ),
+      ));
     }
 
     if (ttsStart != -1 && ttsEnd > ttsStart) {
@@ -456,19 +555,19 @@ class _ChapterContentViewState extends State<ChapterContentView> {
         ));
       }
 
-      final isTtsSpan = interval.highlight.id == 'tts_active_highlight';
+      final isTransientSpan = interval.highlight.id == 'tts_active_highlight' ||
+          interval.highlight.id == 'search_active_highlight';
 
       spans.add(TextSpan(
         text: fullText.substring(interval.start, interval.end),
         style: TextStyle(
-          color: isTtsSpan ? baseTextColor : Colors.black87,
+          color: interval.highlight.id == 'tts_active_highlight' ? baseTextColor : Colors.black87,
           backgroundColor: Color(interval.highlight.colorValue),
-          fontWeight: isTtsSpan ? FontWeight.w600 : FontWeight.w500,
+          fontWeight: isTransientSpan ? FontWeight.w700 : FontWeight.w500,
         ),
-        recognizer: isTtsSpan
+        recognizer: isTransientSpan
             ? null
-            : (TapGestureRecognizer()
-              ..onTap = () {
+            : _createRecognizer(() {
                 _showHighlightActionSheet(context, interval.highlight, reader);
               }),
       ));
@@ -573,7 +672,7 @@ class _ChapterContentViewState extends State<ChapterContentView> {
     final settings = reader.themeSettings;
     final textColor = settings.activeText;
 
-    final sanitizedContent = BookParserService.sanitizeReadingText(widget.content);
+    final sanitizedContent = _getSanitizedContent();
     final chapterHighlights = reader.highlights.where((h) => h.chapterIndex == widget.chapterIndex).toList();
 
     return GestureDetector(

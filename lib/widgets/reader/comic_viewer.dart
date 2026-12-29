@@ -106,13 +106,9 @@ class ComicViewerState extends State<ComicViewer> {
 
   void jumpToPage(int index) {
     if (index < 0 || index >= widget.pages.length) return;
-    setState(() {
-      _currentPageIndex = index;
-    });
+    _syncProgress(index, force: true);
     if (_readingMode == ComicReadingMode.webtoon) {
-      // In webtoon mode, jump or scroll
-      // Scroll position approximation
-      if (_verticalScrollController.hasClients) {
+      if (_verticalScrollController.hasClients && widget.pages.length > 1) {
         final maxScroll = _verticalScrollController.position.maxScrollExtent;
         final target = (maxScroll / (widget.pages.length - 1)) * index;
         _verticalScrollController.jumpTo(target.clamp(0.0, maxScroll));
@@ -122,7 +118,6 @@ class ComicViewerState extends State<ComicViewer> {
         _pageController.jumpToPage(index);
       }
     }
-    _syncProgress(index);
   }
 
   void previousPage() {
@@ -137,8 +132,8 @@ class ComicViewerState extends State<ComicViewer> {
     }
   }
 
-  void _syncProgress(int pageIndex) {
-    if (pageIndex == _currentPageIndex) return;
+  void _syncProgress(int pageIndex, {bool force = false}) {
+    if (!force && pageIndex == _currentPageIndex) return;
     setState(() {
       _currentPageIndex = pageIndex;
     });
@@ -534,6 +529,7 @@ class _ComicThumbnailsSheet extends StatelessWidget {
                         Image.file(
                           file,
                           fit: BoxFit.cover,
+                          cacheWidth: 360,
                           filterQuality: FilterQuality.low,
                           errorBuilder: (context, error, stackTrace) => Container(
                             color: Colors.grey.withValues(alpha: 0.2),

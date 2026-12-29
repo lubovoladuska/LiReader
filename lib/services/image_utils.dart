@@ -18,8 +18,12 @@ class ImageUtils {
       final length = await file.length();
       final readLength = length > 65536 ? 65536 : length;
       final raf = await file.open(mode: FileMode.read);
-      final bytes = await raf.read(readLength);
-      await raf.close();
+      final Uint8List bytes;
+      try {
+        bytes = await raf.read(readLength);
+      } finally {
+        await raf.close();
+      }
 
       return parseExifOrientation(bytes);
     } catch (_) {

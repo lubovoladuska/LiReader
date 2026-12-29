@@ -54,17 +54,21 @@ class AmbientSoundService {
       return _players[trackId];
     }
 
+    AudioPlayer? player;
     try {
       final track = AmbientTrack.defaultTracks.firstWhere(
         (t) => t.id == trackId,
         orElse: () => AmbientTrack.defaultTracks.first,
       );
-      final player = AudioPlayer();
+      player = AudioPlayer();
       await player.setAsset(track.assetPath);
       await player.setLoopMode(LoopMode.one);
       _players[trackId] = player;
       return player;
     } catch (e) {
+      try {
+        await player?.dispose();
+      } catch (_) {}
       debugPrint('Error loading ambient sound asset ($trackId): $e');
       return null;
     }

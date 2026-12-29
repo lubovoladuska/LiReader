@@ -639,12 +639,21 @@ class _HomeScreenState extends State<HomeScreen> {
   );
 }
 
+  double _computeBookProgressFraction(BookItem book) {
+    if (book.totalChaptersOrPages <= 0) return 0.0;
+    if (book.format == BookFormat.cbz || book.format == BookFormat.pdf) {
+      if (book.currentChapterOrPage <= 0 && book.scrollProgress <= 0) return 0.0;
+      return ((book.currentChapterOrPage + 1) / book.totalChaptersOrPages).clamp(0.0, 1.0);
+    }
+    final intraChapter = book.scrollProgress <= 1.0 ? book.scrollProgress.clamp(0.0, 1.0) : 0.0;
+    if (book.currentChapterOrPage == 0 && intraChapter == 0.0) return 0.0;
+    return ((book.currentChapterOrPage + intraChapter) / book.totalChaptersOrPages).clamp(0.0, 1.0);
+  }
+
   Widget _buildBookCard(BuildContext context, BookItem book, bool isDark) {
     final library = context.read<LibraryProvider>();
     final hasCover = book.coverPath != null && File(book.coverPath!).existsSync();
-    final progressFraction = book.totalChaptersOrPages > 0
-        ? ((book.currentChapterOrPage + 1) / book.totalChaptersOrPages).clamp(0.0, 1.0)
-        : 0.0;
+    final progressFraction = _computeBookProgressFraction(book);
 
     return Container(
       decoration: BoxDecoration(
@@ -686,6 +695,7 @@ class _HomeScreenState extends State<HomeScreen> {
                     Image.file(
                       File(book.coverPath!),
                       fit: BoxFit.cover,
+                      cacheWidth: 420,
                     )
                   else
                     Container(
@@ -846,9 +856,7 @@ class _HomeScreenState extends State<HomeScreen> {
   Widget _buildBookListTile(BuildContext context, BookItem book, bool isDark) {
     final library = context.read<LibraryProvider>();
     final hasCover = book.coverPath != null && File(book.coverPath!).existsSync();
-    final progressFraction = book.totalChaptersOrPages > 0
-        ? ((book.currentChapterOrPage + 1) / book.totalChaptersOrPages).clamp(0.0, 1.0)
-        : 0.0;
+    final progressFraction = _computeBookProgressFraction(book);
     final progressPercent = (progressFraction * 100).toInt();
 
     return Material(
@@ -886,6 +894,7 @@ class _HomeScreenState extends State<HomeScreen> {
                       ? Image.file(
                           File(book.coverPath!),
                           fit: BoxFit.cover,
+                          cacheWidth: 160,
                         )
                       : Container(
                           decoration: BoxDecoration(
