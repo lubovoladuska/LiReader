@@ -828,7 +828,9 @@ class _HomeScreenState extends State<HomeScreen> {
                       crossAxisAlignment: CrossAxisAlignment.center,
                       children: [
                         Text(
-                          'Глава ${book.currentChapterOrPage + 1} из ${book.totalChaptersOrPages}',
+                          (book.format == BookFormat.pdf || book.format == BookFormat.cbz)
+                              ? 'Стр. ${book.currentChapterOrPage + 1} из ${book.totalChaptersOrPages}'
+                              : 'Глава ${book.currentChapterOrPage + 1} из ${book.totalChaptersOrPages}',
                           style: TextStyle(
                             fontSize: 10,
                             fontWeight: FontWeight.w600,

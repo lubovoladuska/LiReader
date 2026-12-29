@@ -102,6 +102,7 @@ class _ChapterContentViewState extends State<ChapterContentView> {
   DateTime _lastSpanActionTime = DateTime.fromMillisecondsSinceEpoch(0);
   DateTime _lastMenuToggleTime = DateTime.fromMillisecondsSinceEpoch(0);
   int _lastHandledSearchToken = -1;
+  int _lastHandledStepNavToken = -1;
 
   static final RegExp _footnoteRegex = RegExp(r'\[(?:\*+|\d+|[a-zA-Z0-9_\-]+)\]');
 
@@ -204,6 +205,7 @@ class _ChapterContentViewState extends State<ChapterContentView> {
     _scrollController.addListener(_onScroll);
     TtsService.instance.currentParagraphNotifier.addListener(_onTtsParagraphChanged);
     _reader.searchJumpNotifier.addListener(_onSearchJumpRequested);
+    _reader.stepNavigationNotifier.addListener(_onStepNavigationRequested);
 
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
@@ -301,8 +303,50 @@ class _ChapterContentViewState extends State<ChapterContentView> {
     _jumpToCharOffset(targetChar, animate: true);
   }
 
+  void _onStepNavigationRequested() {
+    if (!mounted || _reader.currentChapterIndex != widget.chapterIndex) return;
+    final event = _reader.stepNavigationNotifier.value;
+    if (event == null || event.$2 == _lastHandledStepNavToken) return;
+    _lastHandledStepNavToken = event.$2;
+
+    final dir = event.$1;
+    if (_reader.themeSettings.layoutMode == ReaderLayoutMode.paged) {
+      _goToPagedIndex(_currentPagedIndex + dir);
+      return;
+    }
+
+    if (!_scrollController.hasClients) return;
+    final pos = _scrollController.position;
+    final max = pos.maxScrollExtent;
+    final curr = _scrollController.offset;
+    final step = (pos.viewportDimension * 0.85).clamp(120.0, 1400.0);
+
+    if (dir > 0) {
+      if (curr >= max - 6.0) {
+        widget.onNextChapter?.call();
+      } else {
+        _scrollController.animateTo(
+          (curr + step).clamp(0.0, max),
+          duration: const Duration(milliseconds: 220),
+          curve: Curves.easeOutCubic,
+        );
+      }
+    } else {
+      if (curr <= 6.0) {
+        widget.onPreviousChapter?.call();
+      } else {
+        _scrollController.animateTo(
+          (curr - step).clamp(0.0, max),
+          duration: const Duration(milliseconds: 220),
+          curve: Curves.easeOutCubic,
+        );
+      }
+    }
+  }
+
   @override
   void dispose() {
+    _reader.stepNavigationNotifier.removeListener(_onStepNavigationRequested);
     _reader.searchJumpNotifier.removeListener(_onSearchJumpRequested);
     TtsService.instance.currentParagraphNotifier.removeListener(_onTtsParagraphChanged);
     _scrollController.removeListener(_onScroll);

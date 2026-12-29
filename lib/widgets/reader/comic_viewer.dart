@@ -44,14 +44,30 @@ class ComicViewerState extends State<ComicViewer> {
   ComicReadingMode _readingMode = ComicReadingMode.leftToRight;
   int _currentPageIndex = 0;
   Color _backgroundColor = Colors.black;
+  late final ReaderProvider _reader;
+  int _lastHandledStepToken = -1;
 
   @override
   void initState() {
     super.initState();
+    _reader = context.read<ReaderProvider>();
+    _reader.stepNavigationNotifier.addListener(_onStepNav);
     _currentPageIndex = widget.initialPage.clamp(0, widget.pages.isEmpty ? 0 : widget.pages.length - 1);
     _pageController = PageController(initialPage: _currentPageIndex);
     _verticalScrollController = ScrollController();
     _loadSettings();
+  }
+
+  void _onStepNav() {
+    if (!mounted) return;
+    final ev = _reader.stepNavigationNotifier.value;
+    if (ev == null || ev.$2 == _lastHandledStepToken) return;
+    _lastHandledStepToken = ev.$2;
+    if (ev.$1 > 0) {
+      nextPage();
+    } else {
+      previousPage();
+    }
   }
 
   Future<void> _loadSettings() async {
@@ -179,6 +195,7 @@ class ComicViewerState extends State<ComicViewer> {
 
   @override
   void dispose() {
+    _reader.stepNavigationNotifier.removeListener(_onStepNav);
     _pageController.dispose();
     _verticalScrollController.dispose();
     super.dispose();

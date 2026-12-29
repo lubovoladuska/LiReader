@@ -1,19 +1,23 @@
 import 'dart:async';
+import 'dart:io';
 import 'package:file_picker/file_picker.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
-import 'package:pdfrx/pdfrx.dart';
 import 'package:provider/provider.dart';
 import '../models/book_item.dart';
+import '../models/reader_theme_settings.dart';
 import '../providers/library_provider.dart';
 import '../providers/reader_provider.dart';
+import '../services/reader_hardware_service.dart';
 import '../services/tts_service.dart';
 import '../theme/app_theme.dart';
 import '../widgets/reader/book_notes_sidebar.dart';
 import '../widgets/reader/book_search_sheet.dart';
 import '../widgets/reader/chapter_content_view.dart';
 import '../widgets/reader/chapter_picker_dialog.dart';
+import '../widgets/reader/pdf_reader_view.dart';
 import '../widgets/reader/reader_theme_settings_sheet.dart';
 import '../widgets/reader/sleep_timer_dialog.dart';
 import '../widgets/reader/tts_mini_player.dart';
@@ -34,10 +38,14 @@ class ReaderScreen extends StatefulWidget {
 class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver {
   final GlobalKey<ScaffoldState> _scaffoldKey = GlobalKey<ScaffoldState>();
   final GlobalKey<ComicViewerState> _comicViewerKey = GlobalKey<ComicViewerState>();
+  final GlobalKey<PdfReaderViewState> _pdfViewerKey = GlobalKey<PdfReaderViewState>();
+  final FocusNode _keyboardFocusNode = FocusNode(debugLabel: 'ReaderKeyboardFocus');
   late PageController _pageController;
   late ReaderProvider _readerProvider;
   Timer? _clockTimer;
+  Timer? _brightnessHudTimer;
   final ValueNotifier<String> _currentTimeNotifier = ValueNotifier<String>('');
+  final ValueNotifier<double?> _brightnessHudNotifier = ValueNotifier<double?>(null);
   bool? _lastSystemUiMenuVisible;
 
   @override
@@ -84,12 +92,70 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _clockTimer?.cancel();
+    _brightnessHudTimer?.cancel();
     _currentTimeNotifier.dispose();
+    _brightnessHudNotifier.dispose();
+    _keyboardFocusNode.dispose();
     _readerProvider.dispose();
     AmbientSoundService.instance.stop();
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
     _pageController.dispose();
     super.dispose();
+  }
+
+  KeyEventResult _handleKeyEvent(FocusNode node, KeyEvent event) {
+    if (event is! KeyDownEvent && event is! KeyRepeatEvent) {
+      return KeyEventResult.ignored;
+    }
+    // Never hijack typing inside TextFields (e.g. search bar, note dialog, go-to-page input)
+    final primaryContext = FocusManager.instance.primaryFocus?.context;
+    if (primaryContext != null && primaryContext.findAncestorWidgetOfExactType<EditableText>() != null) {
+      return KeyEventResult.ignored;
+    }
+
+    final key = event.logicalKey;
+    final isShift = HardwareKeyboard.instance.isShiftPressed;
+
+    if (key == LogicalKeyboardKey.space) {
+      if (isShift) {
+        _readerProvider.stepBackward();
+      } else {
+        _readerProvider.stepForward();
+      }
+      return KeyEventResult.handled;
+    } else if (key == LogicalKeyboardKey.pageDown ||
+        key == LogicalKeyboardKey.arrowDown ||
+        key == LogicalKeyboardKey.arrowRight) {
+      _readerProvider.stepForward();
+      return KeyEventResult.handled;
+    } else if (key == LogicalKeyboardKey.pageUp ||
+        key == LogicalKeyboardKey.arrowUp ||
+        key == LogicalKeyboardKey.arrowLeft) {
+      _readerProvider.stepBackward();
+      return KeyEventResult.handled;
+    } else if (key == LogicalKeyboardKey.escape && event is KeyDownEvent) {
+      if (_readerProvider.searchResults.isNotEmpty) {
+        _readerProvider.clearSearch();
+      } else {
+        _readerProvider.toggleMenu();
+      }
+      return KeyEventResult.handled;
+    }
+
+    return KeyEventResult.ignored;
+  }
+
+  void _onLeftEdgeBrightnessDragUpdate(DragUpdateDetails details, ReaderProvider reader) {
+    final dy = details.primaryDelta ?? 0.0;
+    if (dy == 0.0) return;
+    final current = reader.themeSettings.hasCustomBrightness ? reader.themeSettings.readerBrightness : 0.65;
+    final updated = (current - dy / 280.0).clamp(0.05, 1.0);
+    reader.setReaderBrightness(updated);
+    _brightnessHudNotifier.value = updated;
+    _brightnessHudTimer?.cancel();
+    _brightnessHudTimer = Timer(const Duration(milliseconds: 950), () {
+      if (mounted) _brightnessHudNotifier.value = null;
+    });
   }
 
   void _updateSystemUI(bool isMenuVisible) {
@@ -248,18 +314,23 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
           }
 
           final isComic = widget.book.format == BookFormat.cbz;
-          final currentChapterTitle = isComic
-              ? (chapters.isNotEmpty && reader.currentChapterIndex < chapters.length
-                  ? 'Стр. ${reader.currentChapterIndex + 1} из ${chapters.length}'
-                  : 'Комикс')
-              : (chapters.isNotEmpty && reader.currentChapterIndex < chapters.length
-                  ? chapters[reader.currentChapterIndex].title
-                  : 'Чтение');
+          final isPdf = widget.book.format == BookFormat.pdf;
+          final totalNavUnits = isPdf ? reader.pdfTotalPages : chapters.length;
+          final currentChapterTitle = isPdf
+              ? 'Стр. ${reader.currentChapterIndex + 1} из ${reader.pdfTotalPages}'
+              : (isComic
+                  ? (chapters.isNotEmpty && reader.currentChapterIndex < chapters.length
+                      ? 'Стр. ${reader.currentChapterIndex + 1} из ${chapters.length}'
+                      : 'Комикс')
+                  : (chapters.isNotEmpty && reader.currentChapterIndex < chapters.length
+                      ? chapters[reader.currentChapterIndex].title
+                      : 'Чтение'));
 
           _updateSystemUI(reader.isMenuVisible);
           final isDesktop = MediaQuery.of(context).size.width > 700;
 
           if (!isComic &&
+              !isPdf &&
               _pageController.hasClients &&
               _pageController.positions.isNotEmpty &&
               _pageController.page?.round() != reader.currentChapterIndex) {
@@ -272,79 +343,157 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
             });
           }
 
-          return Scaffold(
-            backgroundColor: reader.themeSettings.activeBackground,
-            key: _scaffoldKey,
-            endDrawer: isComic
-                ? null
-                : BookNotesSidebar(
-                    onSelectChapter: (idx) {
-                      if (widget.book.format != BookFormat.pdf) {
+          final isAndroidPlatform = !kIsWeb && Platform.isAndroid;
+          final softwareDimAlpha = ReaderHardwareService.computeSoftwareDimOverlay(
+            reader.themeSettings.readerBrightness,
+            isAndroid: isAndroidPlatform,
+          );
+          final warmAlpha = (reader.themeSettings.warmLightIntensity * 0.42).clamp(0.0, 0.35);
+
+          return Focus(
+            focusNode: _keyboardFocusNode,
+            autofocus: true,
+            onKeyEvent: _handleKeyEvent,
+            child: Scaffold(
+              backgroundColor: reader.themeSettings.activeBackground,
+              key: _scaffoldKey,
+              endDrawer: (isComic || isPdf)
+                  ? null
+                  : BookNotesSidebar(
+                      onSelectChapter: (idx) {
                         _pageController.jumpToPage(idx);
-                      }
-                    },
-                  ),
-            body: Stack(
-              children: [
-                // Base content: PDF, Comic (CBZ), or Chapters PageView (stays fullscreen without layout jump)
-                if (widget.book.format == BookFormat.pdf)
-                  Positioned.fill(
-                    child: GestureDetector(
-                      behavior: HitTestBehavior.translucent,
-                      onTap: () => reader.toggleMenu(),
-                      child: PdfViewer.file(
-                        widget.book.filePath,
-                        params: PdfViewerParams(
-                          onViewerReady: (document, controller) {
-                            debugPrint('PDF loaded: ${document.pages.length} pages');
-                          },
+                      },
+                    ),
+              body: Stack(
+                children: [
+                  // Base content: PDF Pro, Comic (CBZ), or Chapters PageView
+                  if (isPdf)
+                    Positioned.fill(
+                      child: PdfReaderView(
+                        key: _pdfViewerKey,
+                        book: widget.book,
+                        onToggleMenu: () => reader.toggleMenu(),
+                      ),
+                    )
+                  else if (isComic)
+                    Positioned.fill(
+                      child: ComicViewer(
+                        key: _comicViewerKey,
+                        book: widget.book,
+                        pages: chapters,
+                        initialPage: reader.currentChapterIndex,
+                        onToggleMenu: () => reader.toggleMenu(),
+                        isMenuVisible: reader.isMenuVisible,
+                      ),
+                    )
+                  else
+                    Positioned.fill(
+                      child: PageView.builder(
+                        controller: _pageController,
+                        physics: const NeverScrollableScrollPhysics(),
+                        itemCount: chapters.length,
+                        onPageChanged: (idx) => _onPageChanged(idx, reader),
+                        itemBuilder: (ctx, idx) {
+                          final chap = chapters[idx];
+                          return ChapterContentView(
+                            title: chap.title,
+                            content: chap.content,
+                            chapterIndex: idx,
+                            onPreviousChapter: idx > 0
+                                ? () {
+                                    _pageController.previousPage(
+                                      duration: const Duration(milliseconds: 300),
+                                      curve: Curves.easeInOut,
+                                    );
+                                  }
+                                : null,
+                            onNextChapter: idx < chapters.length - 1
+                                ? () {
+                                    _pageController.nextPage(
+                                      duration: const Duration(milliseconds: 300),
+                                      curve: Curves.easeInOut,
+                                    );
+                                  }
+                                : null,
+                          );
+                        },
+                      ),
+                    ),
+
+                  // Eye-Care Warm Blue-Light Filter & Night Software Dimming Overlay
+                  if (warmAlpha > 0.005 || softwareDimAlpha > 0.005)
+                    Positioned.fill(
+                      child: IgnorePointer(
+                        child: Stack(
+                          fit: StackFit.expand,
+                          children: [
+                            if (warmAlpha > 0.005)
+                              ColoredBox(
+                                color: const Color(0xFFFF8A24).withValues(alpha: warmAlpha),
+                              ),
+                            if (softwareDimAlpha > 0.005)
+                              ColoredBox(
+                                color: Colors.black.withValues(alpha: softwareDimAlpha),
+                              ),
+                          ],
                         ),
                       ),
                     ),
-                  )
-                else if (isComic)
-                  Positioned.fill(
-                    child: ComicViewer(
-                      key: _comicViewerKey,
-                      book: widget.book,
-                      pages: chapters,
-                      initialPage: reader.currentChapterIndex,
-                      onToggleMenu: () => reader.toggleMenu(),
-                      isMenuVisible: reader.isMenuVisible,
+
+                  // Left-Edge Vertical Swipe Gesture Zone for Instant Brightness Control
+                  if (reader.themeSettings.leftEdgeBrightnessGesture)
+                    Positioned(
+                      left: 0,
+                      top: 72,
+                      bottom: 92,
+                      width: 26,
+                      child: GestureDetector(
+                        behavior: HitTestBehavior.translucent,
+                        onVerticalDragUpdate: (d) => _onLeftEdgeBrightnessDragUpdate(d, reader),
+                      ),
                     ),
-                  )
-                else
-                  Positioned.fill(
-                    child: PageView.builder(
-                      controller: _pageController,
-                      physics: const NeverScrollableScrollPhysics(),
-                      itemCount: chapters.length,
-                      onPageChanged: (idx) => _onPageChanged(idx, reader),
-                      itemBuilder: (ctx, idx) {
-                        final chap = chapters[idx];
-                        return ChapterContentView(
-                          title: chap.title,
-                          content: chap.content,
-                          chapterIndex: idx,
-                          onPreviousChapter: idx > 0
-                              ? () {
-                                  _pageController.previousPage(
-                                    duration: const Duration(milliseconds: 300),
-                                    curve: Curves.easeInOut,
-                                  );
-                                }
-                              : null,
-                          onNextChapter: idx < chapters.length - 1
-                              ? () {
-                                  _pageController.nextPage(
-                                    duration: const Duration(milliseconds: 300),
-                                    curve: Curves.easeInOut,
-                                  );
-                                }
-                              : null,
-                        );
-                      },
-                    ),
+
+                  // Floating Brightness HUD Indicator
+                  ValueListenableBuilder<double?>(
+                    valueListenable: _brightnessHudNotifier,
+                    builder: (context, hudBrightness, _) {
+                      if (hudBrightness == null) return const SizedBox.shrink();
+                      return Positioned.fill(
+                        child: IgnorePointer(
+                          child: Center(
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 11),
+                              decoration: BoxDecoration(
+                                color: Colors.black.withValues(alpha: 0.78),
+                                borderRadius: BorderRadius.circular(20),
+                                boxShadow: const [
+                                  BoxShadow(color: Colors.black38, blurRadius: 12, offset: Offset(0, 4)),
+                                ],
+                              ),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Icon(
+                                    hudBrightness > 0.5 ? Icons.wb_sunny_rounded : Icons.brightness_low_rounded,
+                                    color: Colors.amberAccent,
+                                    size: 20,
+                                  ),
+                                  const SizedBox(width: 10),
+                                  Text(
+                                    'Яркость: ${(hudBrightness * 100).round()}%',
+                                    style: const TextStyle(
+                                      color: Colors.white,
+                                      fontSize: 13.5,
+                                      fontWeight: FontWeight.bold,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                      );
+                    },
                   ),
 
                 // Smooth Animated Top App Bar Overlay
@@ -381,7 +530,9 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
                                       onTap: () async {
                                         if (isComic) {
                                           _comicViewerKey.currentState?.showThumbnailsSheet(context);
-                                        } else if (widget.book.format != BookFormat.pdf) {
+                                        } else if (isPdf) {
+                                          _pdfViewerKey.currentState?.showOutlineOrGoToPageDialog(context);
+                                        } else {
                                           final selected = await showDialog<int>(
                                             context: context,
                                             builder: (ctx) => ChangeNotifierProvider.value(
@@ -416,16 +567,14 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
                                                 style: const TextStyle(fontSize: 14.5, fontWeight: FontWeight.w600),
                                               ),
                                             ),
-                                            if (widget.book.format != BookFormat.pdf) ...[
-                                              const SizedBox(width: 4),
-                                              const Icon(Icons.keyboard_arrow_down_rounded, size: 20),
-                                            ],
+                                            const SizedBox(width: 4),
+                                            const Icon(Icons.keyboard_arrow_down_rounded, size: 20),
                                           ],
                                         ),
                                       ),
                                     ),
                                   ),
-                                  // Comic specific buttons OR standard book buttons
+                                  // Comic specific buttons OR PDF / standard book buttons
                                   if (isComic) ...[
                                     IconButton(
                                       icon: const Icon(Icons.grid_view_rounded),
@@ -438,36 +587,43 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
                                       onPressed: () => _comicViewerKey.currentState?.showComicSettingsDialog(context),
                                     ),
                                   ] else ...[
-                                    // Quotes / Highlights button with badge
-                                    Stack(
-                                      alignment: Alignment.center,
-                                      children: [
-                                        IconButton(
-                                          icon: const Icon(Icons.format_quote_rounded),
-                                          tooltip: 'Цитаты и заметки (${reader.highlights.length})',
-                                          color: reader.highlights.isNotEmpty ? AppTheme.primaryPinkDark : null,
-                                          onPressed: () => _scaffoldKey.currentState?.openEndDrawer(),
-                                        ),
-                                        if (reader.highlights.isNotEmpty)
-                                          Positioned(
-                                            top: 8,
-                                            right: 8,
-                                            child: Container(
-                                              padding: const EdgeInsets.all(3),
-                                              decoration: const BoxDecoration(
-                                                color: AppTheme.primaryPinkDark,
-                                                shape: BoxShape.circle,
-                                              ),
-                                              constraints: const BoxConstraints(minWidth: 14, minHeight: 14),
-                                              child: Text(
-                                                '${reader.highlights.length}',
-                                                style: const TextStyle(color: Colors.white, fontSize: 8.5, fontWeight: FontWeight.bold),
-                                                textAlign: TextAlign.center,
+                                    if (!isPdf)
+                                      // Quotes / Highlights button with badge
+                                      Stack(
+                                        alignment: Alignment.center,
+                                        children: [
+                                          IconButton(
+                                            icon: const Icon(Icons.format_quote_rounded),
+                                            tooltip: 'Цитаты и заметки (${reader.highlights.length})',
+                                            color: reader.highlights.isNotEmpty ? AppTheme.primaryPinkDark : null,
+                                            onPressed: () => _scaffoldKey.currentState?.openEndDrawer(),
+                                          ),
+                                          if (reader.highlights.isNotEmpty)
+                                            Positioned(
+                                              top: 8,
+                                              right: 8,
+                                              child: Container(
+                                                padding: const EdgeInsets.all(3),
+                                                decoration: const BoxDecoration(
+                                                  color: AppTheme.primaryPinkDark,
+                                                  shape: BoxShape.circle,
+                                                ),
+                                                constraints: const BoxConstraints(minWidth: 14, minHeight: 14),
+                                                child: Text(
+                                                  '${reader.highlights.length}',
+                                                  style: const TextStyle(color: Colors.white, fontSize: 8.5, fontWeight: FontWeight.bold),
+                                                  textAlign: TextAlign.center,
+                                                ),
                                               ),
                                             ),
-                                          ),
-                                      ],
-                                    ),
+                                        ],
+                                      ),
+                                    if (isPdf)
+                                      IconButton(
+                                        icon: const Icon(Icons.list_alt_rounded),
+                                        tooltip: 'Оглавление PDF / К странице',
+                                        onPressed: () => _pdfViewerKey.currentState?.showOutlineOrGoToPageDialog(context),
+                                      ),
                                     // Ambient Soundscape button
                                     ValueListenableBuilder<bool>(
                                       valueListenable: AmbientSoundService.instance.isPlayingNotifier,
@@ -482,13 +638,12 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
                                         );
                                       },
                                     ),
-                                    // Theme & Typography Settings
-                                    if (widget.book.format != BookFormat.pdf)
-                                      IconButton(
-                                        icon: const Icon(Icons.tune_rounded),
-                                        tooltip: 'Оформление текста и темы',
-                                        onPressed: () => _showThemeSettings(context, reader),
-                                      ),
+                                    // Theme, Eye Comfort & PDF Color Filter Settings
+                                    IconButton(
+                                      icon: const Icon(Icons.tune_rounded),
+                                      tooltip: isPdf ? 'Защита глаз и режим PDF' : 'Оформление текста и защита глаз',
+                                      onPressed: () => _showThemeSettings(context, reader),
+                                    ),
                                   ],
                                   // More options menu (Wallpaper, Search, Sleep timer)
                                   PopupMenuButton<String>(
@@ -497,15 +652,19 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
                                     onSelected: (val) async {
                                       switch (val) {
                                         case 'toc':
-                                          final selected = await showDialog<int>(
-                                            context: context,
-                                            builder: (ctx) => ChangeNotifierProvider.value(
-                                              value: reader,
-                                              child: const ChapterPickerDialog(),
-                                            ),
-                                          );
-                                          if (selected != null && widget.book.format != BookFormat.pdf) {
-                                            _pageController.jumpToPage(selected);
+                                          if (isPdf) {
+                                            _pdfViewerKey.currentState?.showOutlineOrGoToPageDialog(context);
+                                          } else {
+                                            final selected = await showDialog<int>(
+                                              context: context,
+                                              builder: (ctx) => ChangeNotifierProvider.value(
+                                                value: reader,
+                                                child: const ChapterPickerDialog(),
+                                              ),
+                                            );
+                                            if (selected != null) {
+                                              _pageController.jumpToPage(selected);
+                                            }
                                           }
                                           break;
                                         case 'wallpaper':
@@ -536,7 +695,7 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
                                           ],
                                         ),
                                       ),
-                                      if (widget.book.format != BookFormat.pdf && !isComic)
+                                      if (!isPdf && !isComic)
                                         const PopupMenuItem(
                                           value: 'tts',
                                           child: Row(
@@ -547,14 +706,14 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
                                             ],
                                           ),
                                         ),
-                                      if (widget.book.format != BookFormat.pdf && !isComic)
-                                        const PopupMenuItem(
+                                      if (!isComic)
+                                        PopupMenuItem(
                                           value: 'toc',
                                           child: Row(
                                             children: [
-                                              Icon(Icons.list_alt_rounded, size: 20, color: AppTheme.primaryPinkDark),
-                                              SizedBox(width: 12),
-                                              Text('Оглавление / Список глав'),
+                                              const Icon(Icons.list_alt_rounded, size: 20, color: AppTheme.primaryPinkDark),
+                                              const SizedBox(width: 12),
+                                              Text(isPdf ? 'Оглавление PDF / К странице' : 'Оглавление / Список глав'),
                                             ],
                                           ),
                                         ),
@@ -729,8 +888,8 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
                           ),
                       ],
 
-                      // Interactive Chapter Navigation Bar at Bottom (smooth animated slide & fade)
-                      if (widget.book.format != BookFormat.pdf && chapters.length > 1)
+                      // Interactive Chapter / Page Navigation Bar at Bottom (supports Text, Comic, and PDF!)
+                      if (totalNavUnits > 1)
                         Positioned(
                           left: 14,
                           right: 14,
@@ -775,7 +934,7 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
                                               // Previous chapter/page button
                                               IconButton(
                                                 icon: const Icon(Icons.skip_previous_rounded, size: 26),
-                                                tooltip: isComic ? 'Предыдущая страница' : 'Предыдущая глава',
+                                                tooltip: (isComic || isPdf) ? 'Предыдущая страница' : 'Предыдущая глава',
                                                 color: reader.currentChapterIndex > 0
                                                     ? AppTheme.primaryPinkDark
                                                     : Colors.grey.withValues(alpha: 0.35),
@@ -783,6 +942,8 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
                                                     ? () {
                                                         if (isComic) {
                                                           _comicViewerKey.currentState?.previousPage();
+                                                        } else if (isPdf) {
+                                                          _pdfViewerKey.currentState?.previousPage();
                                                         } else {
                                                           _pageController.jumpToPage(reader.currentChapterIndex - 1);
                                                         }
@@ -796,6 +957,8 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
                                                   onTap: () async {
                                                     if (isComic) {
                                                       _comicViewerKey.currentState?.showThumbnailsSheet(context);
+                                                    } else if (isPdf) {
+                                                      _pdfViewerKey.currentState?.showOutlineOrGoToPageDialog(context);
                                                     } else {
                                                       final selected = await showDialog<int>(
                                                         context: context,
@@ -819,9 +982,9 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
                                                           mainAxisSize: MainAxisSize.min,
                                                           children: [
                                                             Text(
-                                                              isComic
-                                                                  ? 'Страница ${reader.currentChapterIndex + 1} из ${chapters.length}'
-                                                                  : 'Глава ${reader.currentChapterIndex + 1} из ${chapters.length}',
+                                                              (isComic || isPdf)
+                                                                  ? 'Страница ${reader.currentChapterIndex + 1} из $totalNavUnits'
+                                                                  : 'Глава ${reader.currentChapterIndex + 1} из $totalNavUnits',
                                                               style: const TextStyle(
                                                                 fontSize: 13,
                                                                 fontWeight: FontWeight.bold,
@@ -840,7 +1003,9 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
                                                         Text(
                                                           isComic
                                                               ? (_comicViewerKey.currentState?.readingMode.label ?? 'Комикс')
-                                                              : currentChapterTitle,
+                                                              : (isPdf
+                                                                  ? 'PDF • ${reader.themeSettings.pdfColorMode.label}'
+                                                                  : currentChapterTitle),
                                                           maxLines: 1,
                                                           overflow: TextOverflow.ellipsis,
                                                           textAlign: TextAlign.center,
@@ -857,14 +1022,16 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
                                               // Next chapter/page button
                                               IconButton(
                                                 icon: const Icon(Icons.skip_next_rounded, size: 26),
-                                                tooltip: isComic ? 'Следующая страница' : 'Следующая глава',
-                                                color: reader.currentChapterIndex < chapters.length - 1
+                                                tooltip: (isComic || isPdf) ? 'Следующая страница' : 'Следующая глава',
+                                                color: reader.currentChapterIndex < totalNavUnits - 1
                                                     ? AppTheme.primaryPinkDark
                                                     : Colors.grey.withValues(alpha: 0.35),
-                                                onPressed: reader.currentChapterIndex < chapters.length - 1
+                                                onPressed: reader.currentChapterIndex < totalNavUnits - 1
                                                     ? () {
                                                         if (isComic) {
                                                           _comicViewerKey.currentState?.nextPage();
+                                                        } else if (isPdf) {
+                                                          _pdfViewerKey.currentState?.nextPage();
                                                         } else {
                                                           _pageController.jumpToPage(reader.currentChapterIndex + 1);
                                                         }
@@ -884,16 +1051,18 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
                                               thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 6),
                                             ),
                                             child: Slider(
-                                              value: reader.currentChapterIndex.toDouble().clamp(0.0, (chapters.length - 1).toDouble()),
+                                              value: reader.currentChapterIndex.toDouble().clamp(0.0, (totalNavUnits - 1).toDouble()),
                                               min: 0.0,
-                                              max: (chapters.length - 1).toDouble(),
-                                              divisions: chapters.length > 1 ? chapters.length - 1 : 1,
-                                              label: isComic
+                                              max: (totalNavUnits - 1).toDouble(),
+                                              divisions: totalNavUnits > 1 ? (totalNavUnits - 1).clamp(1, 500) : 1,
+                                              label: (isComic || isPdf)
                                                   ? 'Стр. ${reader.currentChapterIndex + 1}'
                                                   : 'Глава ${reader.currentChapterIndex + 1}',
                                               onChanged: (val) {
                                                 if (isComic) {
                                                   _comicViewerKey.currentState?.jumpToPage(val.toInt());
+                                                } else if (isPdf) {
+                                                  _pdfViewerKey.currentState?.jumpToPage(val.toInt());
                                                 } else {
                                                   _pageController.jumpToPage(val.toInt());
                                                 }
@@ -911,7 +1080,7 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
                         ),
 
                       // Floating TTS Mini Player
-                      if (widget.book.format != BookFormat.pdf && !isComic)
+                      if (!isPdf && !isComic)
                         AnimatedPositioned(
                           duration: const Duration(milliseconds: 250),
                           curve: Curves.easeInOutCubic,
@@ -927,76 +1096,82 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
                         ),
 
                       // Subtle Reading Status Bar at bottom (updates via ValueListenable without rebuilding screen)
-                      if (widget.book.format != BookFormat.pdf)
-                        Positioned(
-                          left: 0,
-                          right: 0,
-                          bottom: 0,
-                          child: IgnorePointer(
-                            child: SafeArea(
-                              child: Container(
-                                padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 6),
-                                child: ValueListenableBuilder<double>(
-                                  valueListenable: reader.scrollProgressNotifier,
-                                  builder: (context, liveScrollProgress, _) {
-                                    final statusStyle = TextStyle(
-                                      fontSize: 11,
-                                      fontWeight: FontWeight.w600,
-                                      color: reader.themeSettings.activeText.withValues(alpha: 0.45),
-                                      letterSpacing: 0.2,
-                                    );
-                                    return Row(
-                                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                                      children: [
-                                        ValueListenableBuilder<(int, int)?>(
-                                          valueListenable: reader.pagedInfoNotifier,
-                                          builder: (context, pagedInfo, _) {
-                                            final String leftLabel;
-                                            if (isComic) {
-                                              leftLabel =
-                                                  'Стр. ${reader.currentChapterIndex + 1} из ${chapters.length} • ${((reader.currentChapterIndex + 1) / (chapters.isEmpty ? 1 : chapters.length) * 100).toInt()}%';
-                                            } else if (pagedInfo != null && chapters.isNotEmpty) {
-                                              leftLabel =
-                                                  'Стр. ${pagedInfo.$1} из ${pagedInfo.$2} • Гл. ${reader.currentChapterIndex + 1}/${chapters.length}';
-                                            } else if (chapters.isNotEmpty) {
-                                              leftLabel =
-                                                  'Гл. ${reader.currentChapterIndex + 1} из ${chapters.length} • ${(liveScrollProgress * 100).toInt()}%';
-                                            } else {
-                                              leftLabel = '${(liveScrollProgress * 100).toInt()}%';
-                                            }
-                                            return Text(leftLabel, style: statusStyle);
-                                          },
-                                        ),
-                                        Row(
-                                          mainAxisSize: MainAxisSize.min,
-                                          children: [
-                                            if (chapters.isNotEmpty) ...[
-                                              Text(
-                                                'Книга: ${(((reader.currentChapterIndex + (isComic ? 1.0 : liveScrollProgress)) / chapters.length) * 100).clamp(0, 100).toInt()}%',
-                                                style: statusStyle,
-                                              ),
-                                              const SizedBox(width: 10),
-                                            ],
-                                            ValueListenableBuilder<String>(
-                                              valueListenable: _currentTimeNotifier,
-                                              builder: (context, timeStr, _) {
-                                                if (timeStr.isEmpty) return const SizedBox.shrink();
-                                                return Text(timeStr, style: statusStyle);
-                                              },
+                      Positioned(
+                        left: 0,
+                        right: 0,
+                        bottom: 0,
+                        child: IgnorePointer(
+                          child: SafeArea(
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 6),
+                              child: ValueListenableBuilder<double>(
+                                valueListenable: reader.scrollProgressNotifier,
+                                builder: (context, liveScrollProgress, _) {
+                                  final statusColor = isPdf
+                                      ? (reader.themeSettings.pdfColorMode == PdfColorMode.night
+                                          ? Colors.white54
+                                          : Colors.white70)
+                                      : reader.themeSettings.activeText.withValues(alpha: 0.45);
+                                  final statusStyle = TextStyle(
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.w600,
+                                    color: statusColor,
+                                    letterSpacing: 0.2,
+                                  );
+                                  return Row(
+                                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                                    children: [
+                                      ValueListenableBuilder<(int, int)?>(
+                                        valueListenable: reader.pagedInfoNotifier,
+                                        builder: (context, pagedInfo, _) {
+                                          final String leftLabel;
+                                          if (isComic || isPdf) {
+                                            final safeTot = totalNavUnits > 0 ? totalNavUnits : 1;
+                                            leftLabel =
+                                                'Стр. ${reader.currentChapterIndex + 1} из $safeTot • ${((reader.currentChapterIndex + 1) / safeTot * 100).toInt()}%';
+                                          } else if (pagedInfo != null && chapters.isNotEmpty) {
+                                            leftLabel =
+                                                'Стр. ${pagedInfo.$1} из ${pagedInfo.$2} • Гл. ${reader.currentChapterIndex + 1}/${chapters.length}';
+                                          } else if (chapters.isNotEmpty) {
+                                            leftLabel =
+                                                'Гл. ${reader.currentChapterIndex + 1} из ${chapters.length} • ${(liveScrollProgress * 100).toInt()}%';
+                                          } else {
+                                            leftLabel = '${(liveScrollProgress * 100).toInt()}%';
+                                          }
+                                          return Text(leftLabel, style: statusStyle);
+                                        },
+                                      ),
+                                      Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          if (totalNavUnits > 0) ...[
+                                            Text(
+                                              'Книга: ${(((reader.currentChapterIndex + ((isComic || isPdf) ? 1.0 : liveScrollProgress)) / totalNavUnits) * 100).clamp(0, 100).toInt()}%',
+                                              style: statusStyle,
                                             ),
+                                            const SizedBox(width: 10),
                                           ],
-                                        ),
-                                      ],
-                                    );
-                                  },
-                                ),
+                                          ValueListenableBuilder<String>(
+                                            valueListenable: _currentTimeNotifier,
+                                            builder: (context, timeStr, _) {
+                                              if (timeStr.isEmpty) return const SizedBox.shrink();
+                                              return Text(timeStr, style: statusStyle);
+                                            },
+                                          ),
+                                        ],
+                                      ),
+                                    ],
+                                  );
+                                },
                               ),
                             ),
                           ),
                         ),
-                      ],
-                    ),
-            );
+                      ),
+                    ],
+                  ),
+                ),
+              );
 
         },
       ),

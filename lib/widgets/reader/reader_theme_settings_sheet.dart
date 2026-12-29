@@ -1,6 +1,7 @@
 import 'dart:io';
 import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
+import '../../models/book_item.dart';
 import '../../models/reader_theme_settings.dart';
 import '../../providers/reader_provider.dart';
 import '../../screens/wallpaper_customization_screen.dart';
@@ -200,6 +201,174 @@ class ReaderThemeSettingsSheet extends StatelessWidget {
               ),
 
               const SizedBox(height: 20),
+
+              // 0. Eye Comfort, Brightness, Warm Light, PDF Color Filter & Physical Controls
+              const Text(
+                'ЗАЩИТА ГЛАЗ И УПРАВЛЕНИЕ',
+                style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold, letterSpacing: 0.8, color: Colors.grey),
+              ),
+              const SizedBox(height: 10),
+              Container(
+                padding: const EdgeInsets.all(14),
+                decoration: BoxDecoration(
+                  color: isDark ? Colors.white.withValues(alpha: 0.04) : Colors.black.withValues(alpha: 0.025),
+                  borderRadius: BorderRadius.circular(16),
+                  border: Border.all(
+                    color: isDark ? const Color(0xFF3B3438) : const Color(0xFFE8E0E3),
+                  ),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    // Reader Brightness Slider + Auto button
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        const Row(
+                          children: [
+                            Icon(Icons.wb_sunny_outlined, size: 17, color: AppTheme.primaryPinkDark),
+                            SizedBox(width: 6),
+                            Text('Яркость в книге', style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600)),
+                          ],
+                        ),
+                        Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Text(
+                              settings.hasCustomBrightness
+                                  ? '${(settings.readerBrightness * 100).round()}%'
+                                  : 'Системная',
+                              style: const TextStyle(
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.bold,
+                                color: AppTheme.primaryPinkDark,
+                              ),
+                            ),
+                            if (settings.hasCustomBrightness) ...[
+                              const SizedBox(width: 6),
+                              InkWell(
+                                onTap: () => reader.resetReaderBrightnessToSystem(),
+                                borderRadius: BorderRadius.circular(8),
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                                  decoration: BoxDecoration(
+                                    color: AppTheme.primaryPinkDark.withValues(alpha: 0.14),
+                                    borderRadius: BorderRadius.circular(8),
+                                  ),
+                                  child: const Text(
+                                    'Авто',
+                                    style: TextStyle(
+                                      fontSize: 11,
+                                      fontWeight: FontWeight.bold,
+                                      color: AppTheme.primaryPinkDark,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ],
+                        ),
+                      ],
+                    ),
+                    Slider(
+                      value: settings.hasCustomBrightness ? settings.readerBrightness : 0.70,
+                      min: 0.05,
+                      max: 1.0,
+                      divisions: 19,
+                      activeColor: AppTheme.primaryPinkDark,
+                      onChanged: (val) => reader.setReaderBrightness(val),
+                    ),
+
+                    // Warm Night Light (Blue-light filter)
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        const Row(
+                          children: [
+                            Icon(Icons.nightlight_round, size: 17, color: Colors.amber),
+                            SizedBox(width: 6),
+                            Text('Тёплый ночной фильтр', style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600)),
+                          ],
+                        ),
+                        Text(
+                          settings.warmLightIntensity <= 0.01
+                              ? 'Выкл'
+                              : '${(settings.warmLightIntensity / 0.65 * 100).round()}%',
+                          style: const TextStyle(
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.bold,
+                            color: AppTheme.primaryPinkDark,
+                          ),
+                        ),
+                      ],
+                    ),
+                    Slider(
+                      value: settings.warmLightIntensity,
+                      min: 0.0,
+                      max: 0.65,
+                      divisions: 13,
+                      activeColor: Colors.amber.shade700,
+                      onChanged: (val) => reader.setWarmLightIntensity(val),
+                    ),
+
+                    // PDF Color Mode (shown prominently when reading a PDF, or available anytime)
+                    if (reader.book.format == BookFormat.pdf) ...[
+                      const SizedBox(height: 6),
+                      const Text(
+                        'Цветовой режим страниц PDF:',
+                        style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
+                      ),
+                      const SizedBox(height: 8),
+                      SizedBox(
+                        width: double.infinity,
+                        child: SegmentedButton<PdfColorMode>(
+                          segments: PdfColorMode.values.map((m) {
+                            return ButtonSegment(
+                              value: m,
+                              label: Text(m.label, style: const TextStyle(fontSize: 11.5)),
+                            );
+                          }).toList(),
+                          selected: {settings.pdfColorMode},
+                          onSelectionChanged: (set) => reader.setPdfColorMode(set.first),
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                    ],
+
+                    const Divider(height: 14),
+                    SwitchListTile.adaptive(
+                      dense: true,
+                      contentPadding: EdgeInsets.zero,
+                      activeTrackColor: AppTheme.primaryPinkDark,
+                      title: const Text('Не гасить экран во время чтения', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
+                      value: settings.keepScreenOn,
+                      onChanged: (val) => reader.setKeepScreenOn(val),
+                    ),
+                    SwitchListTile.adaptive(
+                      dense: true,
+                      contentPadding: EdgeInsets.zero,
+                      activeTrackColor: AppTheme.primaryPinkDark,
+                      title: const Text('Жест яркости по левому краю экрана', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
+                      value: settings.leftEdgeBrightnessGesture,
+                      onChanged: (val) => reader.setLeftEdgeBrightnessGesture(val),
+                    ),
+                    SwitchListTile.adaptive(
+                      dense: true,
+                      contentPadding: EdgeInsets.zero,
+                      activeTrackColor: AppTheme.primaryPinkDark,
+                      title: const Text('Листать кнопками громкости', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
+                      subtitle: Text(
+                        'На ПК также работают Пробел, Стрелки и PageUp/PageDown',
+                        style: TextStyle(fontSize: 11, color: isDark ? Colors.white54 : Colors.black54),
+                      ),
+                      value: settings.volumeKeyPaging,
+                      onChanged: (val) => reader.setVolumeKeyPaging(val),
+                    ),
+                  ],
+                ),
+              ),
+
+              const SizedBox(height: 22),
 
               // 1. Color Presets
               const Text('ЦВЕТОВЫЕ ТЕМЫ', style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold, letterSpacing: 0.8, color: Colors.grey)),

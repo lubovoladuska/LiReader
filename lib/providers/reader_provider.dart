@@ -14,6 +14,7 @@ import '../models/vocabulary_item.dart';
 import '../services/book_parser_service.dart';
 import '../services/custom_font_service.dart';
 import '../services/database_helper.dart';
+import '../services/reader_hardware_service.dart';
 import '../services/tts_service.dart';
 
 typedef ReaderProgressSyncCallback = void Function(
@@ -47,6 +48,13 @@ class ReaderProvider extends ChangeNotifier {
   /// Emits incrementing search jump requests (`(chapterIndex, charOffset, token)`) so ChapterContentView scrolls to match.
   final ValueNotifier<(int, int, int)?> searchJumpNotifier = ValueNotifier<(int, int, int)?>(null);
   int _searchJumpToken = 0;
+
+  /// Emits `(direction, token)` where direction is `+1` (forward) or `-1` (backward) from volume keys or desktop keyboard.
+  final ValueNotifier<(int, int)?> stepNavigationNotifier = ValueNotifier<(int, int)?>(null);
+  int _stepNavToken = 0;
+
+  int _pdfTotalPages = 0;
+  int get pdfTotalPages => _pdfTotalPages > 0 ? _pdfTotalPages : book.totalChaptersOrPages;
 
   /// Remembers scroll progress (fractional 0.0..1.0, or legacy pixel > 1.0 on initial load) per chapter during session.
   final Map<int, double> _chapterSavedProgress = {};
@@ -120,10 +128,16 @@ class ReaderProvider extends ChangeNotifier {
     TtsService.instance.stop();
     _sessionAutoFlushTimer?.cancel();
     _sleepTimer?.cancel();
+    if (_sessionAutoFlushTimer != null) {
+      ReaderHardwareService.instance.setKeepScreenOn(false);
+      ReaderHardwareService.instance.setWindowBrightness(null);
+      ReaderHardwareService.instance.configureVolumeKeyPaging(enable: false);
+    }
     flushPendingState();
     scrollProgressNotifier.dispose();
     pagedInfoNotifier.dispose();
     searchJumpNotifier.dispose();
+    stepNavigationNotifier.dispose();
     super.dispose();
   }
 
@@ -252,10 +266,12 @@ class ReaderProvider extends ChangeNotifier {
       _vocabulary = results[2] as List<VocabularyItem>;
       _completedChapterIndices = results[3] as Set<int>;
 
-      // Clamp chapter index
-      if (_currentChapterIndex >= totalChapters) {
+      // Clamp chapter index (except PDF where total pages is discovered when PdfViewer opens)
+      if (book.format != BookFormat.pdf && _currentChapterIndex >= totalChapters) {
         _currentChapterIndex = 0;
       }
+
+      _applyHardwarePreferences();
 
       // Auto-heal totalChaptersOrPages in DB & memory if updated parser discovered real chapter structure
       if (book.format != BookFormat.pdf &&
@@ -347,8 +363,13 @@ class ReaderProvider extends ChangeNotifier {
 
   void _persistProgressNow() {
     _hasUnsavedProgress = false;
+    if (_sessionAutoFlushTimer == null) return;
     _dbHelper.updateBookProgress(book.id, _currentChapterIndex, _chapterScrollProgress);
-    onProgressSynced?.call(_currentChapterIndex, _chapterScrollProgress);
+    onProgressSynced?.call(
+      _currentChapterIndex,
+      _chapterScrollProgress,
+      totalChaptersOrPages: _pdfTotalPages > 0 ? _pdfTotalPages : null,
+    );
   }
 
   void setChapter(int index, {bool resetChapterProgress = false}) {
@@ -387,6 +408,7 @@ class ReaderProvider extends ChangeNotifier {
       _checkAndMarkChapterCompleted(_currentChapterIndex);
     }
 
+    if (_sessionAutoFlushTimer == null) return;
     _hasUnsavedProgress = true;
     _progressDebounceTimer?.cancel();
     _progressDebounceTimer = Timer(const Duration(milliseconds: 600), () {
@@ -570,10 +592,133 @@ class ReaderProvider extends ChangeNotifier {
     notifyListeners();
   }
 
+  void _applyHardwarePreferences() {
+    if (_sessionAutoFlushTimer == null || _isDisposed) return;
+    ReaderHardwareService.instance.setKeepScreenOn(_themeSettings.keepScreenOn);
+    ReaderHardwareService.instance.setWindowBrightness(
+      _themeSettings.hasCustomBrightness ? _themeSettings.readerBrightness : null,
+    );
+    ReaderHardwareService.instance.configureVolumeKeyPaging(
+      enable: _themeSettings.volumeKeyPaging,
+      onVolumeDown: stepForward,
+      onVolumeUp: stepBackward,
+    );
+  }
+
+  /// Steps one screen/page forward (triggered by Volume Down or Space/PageDown/ArrowRight/ArrowDown).
+  void stepForward() {
+    registerUserActivity();
+    _stepNavToken++;
+    stepNavigationNotifier.value = (1, _stepNavToken);
+  }
+
+  /// Steps one screen/page backward (triggered by Volume Up or PageUp/ArrowLeft/ArrowUp).
+  void stepBackward() {
+    registerUserActivity();
+    _stepNavToken++;
+    stepNavigationNotifier.value = (-1, _stepNavToken);
+  }
+
+  /// Persists and syncs PDF page progress (`pageIndex0Based` out of `totalPages`).
+  void updatePdfProgress(int pageIndex0Based, int totalPages) {
+    registerUserActivity();
+    final safeTotal = totalPages > 0 ? totalPages : 1;
+    final safePage = pageIndex0Based.clamp(0, safeTotal - 1);
+    final totalChanged = _pdfTotalPages != safeTotal;
+    final pageChanged = _currentChapterIndex != safePage;
+
+    _pdfTotalPages = safeTotal;
+    _currentChapterIndex = safePage;
+    final frac = safeTotal > 1 ? (safePage / (safeTotal - 1)).clamp(0.0, 1.0) : 1.0;
+    _chapterScrollProgress = frac;
+    scrollProgressNotifier.value = frac;
+    pagedInfoNotifier.value = (safePage + 1, safeTotal);
+
+    if (pageChanged) {
+      _sessionPagesRead++;
+    }
+
+    if (_sessionAutoFlushTimer != null) {
+      if (totalChanged && safeTotal != book.totalChaptersOrPages) {
+        _dbHelper.updateBookDetails(book.id, totalChaptersOrPages: safeTotal);
+      }
+
+      _hasUnsavedProgress = true;
+      _progressDebounceTimer?.cancel();
+      _progressDebounceTimer = Timer(const Duration(milliseconds: 500), () {
+        if (!_isDisposed && _hasUnsavedProgress) {
+          _hasUnsavedProgress = false;
+          _dbHelper.updateBookProgress(book.id, _currentChapterIndex, _chapterScrollProgress);
+          onProgressSynced?.call(
+            _currentChapterIndex,
+            _chapterScrollProgress,
+            totalChaptersOrPages: safeTotal,
+          );
+        }
+      });
+    }
+
+    if (totalChanged || pageChanged) {
+      _safeNotifyListeners();
+    }
+  }
+
+  void setKeepScreenOn(bool enable) {
+    _themeSettings = _themeSettings.copyWith(keepScreenOn: enable);
+    _persistSettings();
+    ReaderHardwareService.instance.setKeepScreenOn(enable);
+    _safeNotifyListeners();
+  }
+
+  void setVolumeKeyPaging(bool enable) {
+    _themeSettings = _themeSettings.copyWith(volumeKeyPaging: enable);
+    _persistSettings();
+    ReaderHardwareService.instance.configureVolumeKeyPaging(
+      enable: enable,
+      onVolumeDown: stepForward,
+      onVolumeUp: stepBackward,
+    );
+    _safeNotifyListeners();
+  }
+
+  void setLeftEdgeBrightnessGesture(bool enable) {
+    _themeSettings = _themeSettings.copyWith(leftEdgeBrightnessGesture: enable);
+    _persistSettings();
+    _safeNotifyListeners();
+  }
+
+  void setReaderBrightness(double brightness) {
+    final clamped = brightness.clamp(0.05, 1.0);
+    _themeSettings = _themeSettings.copyWith(readerBrightness: clamped);
+    _persistSettings();
+    ReaderHardwareService.instance.setWindowBrightness(clamped);
+    _safeNotifyListeners();
+  }
+
+  void resetReaderBrightnessToSystem() {
+    _themeSettings = _themeSettings.copyWith(readerBrightness: -1.0);
+    _persistSettings();
+    ReaderHardwareService.instance.setWindowBrightness(null);
+    _safeNotifyListeners();
+  }
+
+  void setWarmLightIntensity(double intensity) {
+    _themeSettings = _themeSettings.copyWith(warmLightIntensity: intensity.clamp(0.0, 0.65));
+    _persistSettings();
+    _safeNotifyListeners();
+  }
+
+  void setPdfColorMode(PdfColorMode mode) {
+    _themeSettings = _themeSettings.copyWith(pdfColorMode: mode);
+    _persistSettings();
+    _safeNotifyListeners();
+  }
+
   void resetThemeToDefaults() {
     _themeSettings = const ReaderThemeSettings();
     _persistSettings();
-    notifyListeners();
+    _applyHardwarePreferences();
+    _safeNotifyListeners();
   }
 
   void setFontSize(double size) {

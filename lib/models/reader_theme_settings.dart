@@ -33,6 +33,15 @@ enum ReaderLayoutMode {
   const ReaderLayoutMode(this.label);
 }
 
+enum PdfColorMode {
+  normal('Оригинал'),
+  sepia('Тёплая сепия'),
+  night('Ночной режим');
+
+  final String label;
+  const PdfColorMode(this.label);
+}
+
 enum ReaderColorPreset {
   paper('Тёплая бумага (Sepia)', Color(0xFFF7F1E5), Color(0xFF2E2620)),
   white('Светлый (Дневной)', Color(0xFFFAF8F7), Color(0xFF221E20)),
@@ -82,6 +91,14 @@ class ReaderThemeSettings {
   final bool isAssetBackground;
   final int backgroundRotation; // 0, 90, 180, 270 degrees
 
+  // Stage 3: Eye Comfort, Controls & PDF Color Filter
+  final bool keepScreenOn;
+  final bool volumeKeyPaging;
+  final bool leftEdgeBrightnessGesture;
+  final double readerBrightness; // -1.0 = system default, 0.05..1.0 = manual
+  final double warmLightIntensity; // 0.0..0.65 amber blue-light filter
+  final PdfColorMode pdfColorMode;
+
   const ReaderThemeSettings({
     this.fontFamily = ReaderFontFamily.literata,
     this.customFontFamily,
@@ -104,7 +121,15 @@ class ReaderThemeSettings {
     this.backgroundBlur = 0.0,
     this.isAssetBackground = false,
     this.backgroundRotation = 0,
+    this.keepScreenOn = true,
+    this.volumeKeyPaging = true,
+    this.leftEdgeBrightnessGesture = true,
+    this.readerBrightness = -1.0,
+    this.warmLightIntensity = 0.0,
+    this.pdfColorMode = PdfColorMode.normal,
   });
+
+  bool get hasCustomBrightness => readerBrightness >= 0.0;
 
   bool get hasCustomFont => customFontFamily != null && customFontFamily!.isNotEmpty;
   String get effectiveFontFamily => hasCustomFont ? customFontFamily! : fontFamily.fontFamily;
@@ -137,6 +162,12 @@ class ReaderThemeSettings {
       'backgroundBlur': backgroundBlur,
       'isAssetBackground': isAssetBackground ? 1 : 0,
       'backgroundRotation': backgroundRotation,
+      'keepScreenOn': keepScreenOn ? 1 : 0,
+      'volumeKeyPaging': volumeKeyPaging ? 1 : 0,
+      'leftEdgeBrightnessGesture': leftEdgeBrightnessGesture ? 1 : 0,
+      'readerBrightness': readerBrightness,
+      'warmLightIntensity': warmLightIntensity,
+      'pdfColorMode': pdfColorMode.name,
     };
   }
 
@@ -179,6 +210,15 @@ class ReaderThemeSettings {
       backgroundBlur: (map['backgroundBlur'] as num?)?.toDouble() ?? 0.0,
       isAssetBackground: map['isAssetBackground'] == 1,
       backgroundRotation: (map['backgroundRotation'] as num?)?.toInt() ?? 0,
+      keepScreenOn: map['keepScreenOn'] == null ? true : map['keepScreenOn'] == 1,
+      volumeKeyPaging: map['volumeKeyPaging'] == null ? true : map['volumeKeyPaging'] == 1,
+      leftEdgeBrightnessGesture: map['leftEdgeBrightnessGesture'] == null ? true : map['leftEdgeBrightnessGesture'] == 1,
+      readerBrightness: (map['readerBrightness'] as num?)?.toDouble() ?? -1.0,
+      warmLightIntensity: (map['warmLightIntensity'] as num?)?.toDouble() ?? 0.0,
+      pdfColorMode: PdfColorMode.values.firstWhere(
+        (e) => e.name == map['pdfColorMode'],
+        orElse: () => PdfColorMode.normal,
+      ),
     );
   }
 
@@ -206,6 +246,12 @@ class ReaderThemeSettings {
     double? backgroundBlur,
     bool? isAssetBackground,
     int? backgroundRotation,
+    bool? keepScreenOn,
+    bool? volumeKeyPaging,
+    bool? leftEdgeBrightnessGesture,
+    double? readerBrightness,
+    double? warmLightIntensity,
+    PdfColorMode? pdfColorMode,
   }) {
     return ReaderThemeSettings(
       fontFamily: fontFamily ?? this.fontFamily,
@@ -229,6 +275,12 @@ class ReaderThemeSettings {
       backgroundBlur: backgroundBlur ?? this.backgroundBlur,
       isAssetBackground: clearBackgroundImage ? false : (isAssetBackground ?? this.isAssetBackground),
       backgroundRotation: clearBackgroundImage ? 0 : (backgroundRotation ?? this.backgroundRotation),
+      keepScreenOn: keepScreenOn ?? this.keepScreenOn,
+      volumeKeyPaging: volumeKeyPaging ?? this.volumeKeyPaging,
+      leftEdgeBrightnessGesture: leftEdgeBrightnessGesture ?? this.leftEdgeBrightnessGesture,
+      readerBrightness: readerBrightness ?? this.readerBrightness,
+      warmLightIntensity: warmLightIntensity ?? this.warmLightIntensity,
+      pdfColorMode: pdfColorMode ?? this.pdfColorMode,
     );
   }
 }
