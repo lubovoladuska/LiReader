@@ -21,6 +21,7 @@ class ReaderHardwareService {
   bool _channelInitialized = false;
   VoidCallback? _onVolumeDown;
   VoidCallback? _onVolumeUp;
+  void Function(String action)? _onMediaKey;
 
   void _ensureChannelBound() {
     if (_channelInitialized) return;
@@ -32,6 +33,11 @@ class ReaderHardwareService {
           _onVolumeDown?.call();
         } else if (dir == 'up') {
           _onVolumeUp?.call();
+        }
+      } else if (call.method == 'onMediaKey') {
+        final action = call.arguments as String?;
+        if (action != null) {
+          _onMediaKey?.call(action);
         }
       }
     });
@@ -80,6 +86,19 @@ class ReaderHardwareService {
     _ensureChannelBound();
     try {
       await _channel.invokeMethod('setVolumeKeyIntercept', {'enable': enable});
+    } catch (_) {}
+  }
+
+  /// Enables or disables headset / media button interception on Android during TTS playback.
+  Future<void> configureMediaButtons({
+    required bool enable,
+    void Function(String action)? onMediaKey,
+  }) async {
+    _onMediaKey = enable ? onMediaKey : null;
+    if (kIsWeb || !Platform.isAndroid) return;
+    _ensureChannelBound();
+    try {
+      await _channel.invokeMethod('setMediaButtonIntercept', {'enable': enable});
     } catch (_) {}
   }
 

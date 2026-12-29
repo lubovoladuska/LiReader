@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import '../../services/tts_service.dart';
 import '../../theme/app_theme.dart';
+import 'tts_settings_sheet.dart';
 
 class TtsMiniPlayer extends StatelessWidget {
   final int totalParagraphs;
@@ -159,6 +160,15 @@ class TtsMiniPlayer extends StatelessWidget {
                 constraints: const BoxConstraints(minWidth: 32, minHeight: 32),
                 tooltip: 'Следующий абзац',
                 onPressed: () => tts.nextParagraph(),
+              ),
+
+              // Voice & Pitch Settings Button
+              IconButton(
+                icon: const Icon(Icons.tune_rounded, size: 19),
+                padding: EdgeInsets.zero,
+                constraints: const BoxConstraints(minWidth: 30, minHeight: 30),
+                tooltip: 'Голос и тембр',
+                onPressed: () => TtsSettingsSheet.show(context),
               ),
 
               // Close / Stop Player

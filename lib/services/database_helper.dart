@@ -44,7 +44,7 @@ class DatabaseHelper {
     return await databaseFactory.openDatabase(
       path,
       options: OpenDatabaseOptions(
-        version: 7,
+        version: 8,
         onConfigure: (db) async {
           await db.execute('PRAGMA foreign_keys = ON');
         },
@@ -61,7 +61,7 @@ class DatabaseHelper {
     return databaseFactoryFfi.openDatabase(
       inMemoryDatabasePath,
       options: OpenDatabaseOptions(
-        version: 7,
+        version: 8,
         onConfigure: (db) async {
           await db.execute('PRAGMA foreign_keys = ON');
         },
@@ -164,11 +164,25 @@ class DatabaseHelper {
       )
     ''');
 
+    await db.execute('''
+      CREATE TABLE bookmarks (
+        id TEXT PRIMARY KEY,
+        bookId TEXT NOT NULL,
+        chapterIndex INTEGER NOT NULL,
+        scrollProgress REAL NOT NULL,
+        chapterTitle TEXT NOT NULL,
+        excerpt TEXT,
+        createdAt TEXT NOT NULL,
+        FOREIGN KEY (bookId) REFERENCES books (id) ON DELETE CASCADE
+      )
+    ''');
+
     await _ensureIndexes(db);
   }
 
   Future<void> _ensureIndexes(Database db) async {
     await db.execute('CREATE INDEX IF NOT EXISTS idx_highlights_bookId ON highlights(bookId)');
+    await db.execute('CREATE INDEX IF NOT EXISTS idx_bookmarks_bookId ON bookmarks(bookId)');
     await db.execute('CREATE INDEX IF NOT EXISTS idx_reading_sessions_date ON reading_sessions(date)');
     await db.execute('CREATE INDEX IF NOT EXISTS idx_reading_sessions_bookId ON reading_sessions(bookId)');
     await db.execute('CREATE INDEX IF NOT EXISTS idx_completed_chapters_bookId ON completed_chapters(bookId)');
@@ -256,6 +270,23 @@ class DatabaseHelper {
     }
     if (oldVersion < 7) {
       try {
+        await _ensureIndexes(db);
+      } catch (_) {}
+    }
+    if (oldVersion < 8) {
+      try {
+        await db.execute('''
+          CREATE TABLE IF NOT EXISTS bookmarks (
+            id TEXT PRIMARY KEY,
+            bookId TEXT NOT NULL,
+            chapterIndex INTEGER NOT NULL,
+            scrollProgress REAL NOT NULL,
+            chapterTitle TEXT NOT NULL,
+            excerpt TEXT,
+            createdAt TEXT NOT NULL,
+            FOREIGN KEY (bookId) REFERENCES books (id) ON DELETE CASCADE
+          )
+        ''');
         await _ensureIndexes(db);
       } catch (_) {}
     }
@@ -349,6 +380,7 @@ class DatabaseHelper {
     final db = await database;
     await db.transaction((txn) async {
       await txn.delete('highlights', where: 'bookId = ?', whereArgs: [id]);
+      await txn.delete('bookmarks', where: 'bookId = ?', whereArgs: [id]);
       await txn.delete('completed_chapters', where: 'bookId = ?', whereArgs: [id]);
       // Preserve saved vocabulary words in global dictionary, detaching deleted bookId
       await txn.update('vocabulary', {'bookId': null}, where: 'bookId = ?', whereArgs: [id]);
@@ -396,6 +428,28 @@ class DatabaseHelper {
   Future<void> deleteHighlight(String id) async {
     final db = await database;
     await db.delete('highlights', where: 'id = ?', whereArgs: [id]);
+  }
+
+  // Bookmarks
+  Future<List<BookBookmark>> getBookmarksForBook(String bookId) async {
+    final db = await database;
+    final maps = await db.query(
+      'bookmarks',
+      where: 'bookId = ?',
+      whereArgs: [bookId],
+      orderBy: 'createdAt DESC',
+    );
+    return maps.map((e) => BookBookmark.fromMap(e)).toList();
+  }
+
+  Future<void> insertBookmark(BookBookmark bookmark) async {
+    final db = await database;
+    await db.insert('bookmarks', bookmark.toMap(), conflictAlgorithm: ConflictAlgorithm.replace);
+  }
+
+  Future<void> deleteBookmark(String id) async {
+    final db = await database;
+    await db.delete('bookmarks', where: 'id = ?', whereArgs: [id]);
   }
 
   // Personal Vocabulary / Saved Words

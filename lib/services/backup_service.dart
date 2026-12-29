@@ -18,6 +18,7 @@ class BackupService {
       final books = await db.query('books');
       final shelves = await db.query('shelves');
       final highlights = await db.query('highlights');
+      final bookmarks = await db.query('bookmarks');
       final settings = await db.query('settings');
       final readingSessions = await db.query('reading_sessions');
       final completedChapters = await db.query('completed_chapters');
@@ -33,6 +34,7 @@ class BackupService {
         'books': books,
         'shelves': shelves,
         'highlights': highlights,
+        'bookmarks': bookmarks,
         'settings': settings,
         'reading_sessions': readingSessions,
         'completed_chapters': completedChapters,
@@ -159,6 +161,18 @@ class BackupService {
               if (bId != null && validBookIds.contains(bId)) {
                 await txn.insert('highlights', item, conflictAlgorithm: ConflictAlgorithm.replace);
                 highlightsCount++;
+              }
+            }
+          }
+        }
+
+        // 3.5 Bookmarks (guarded against orphan foreign keys)
+        if (data['bookmarks'] is List) {
+          for (final item in data['bookmarks']) {
+            if (item is Map<String, dynamic>) {
+              final bId = item['bookId'] as String?;
+              if (bId != null && validBookIds.contains(bId)) {
+                await txn.insert('bookmarks', item, conflictAlgorithm: ConflictAlgorithm.replace);
               }
             }
           }

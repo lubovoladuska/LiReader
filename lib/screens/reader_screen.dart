@@ -357,13 +357,28 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
             child: Scaffold(
               backgroundColor: reader.themeSettings.activeBackground,
               key: _scaffoldKey,
-              endDrawer: (isComic || isPdf)
-                  ? null
-                  : BookNotesSidebar(
-                      onSelectChapter: (idx) {
-                        _pageController.jumpToPage(idx);
-                      },
-                    ),
+              endDrawer: BookNotesSidebar(
+                onBeforeChapterJump: () => reader.pushReturnPosition(),
+                onSelectBookmark: (b) {
+                  reader.jumpToBookmark(b);
+                  if (isPdf) {
+                    _pdfViewerKey.currentState?.jumpToPage(b.chapterIndex);
+                  } else if (isComic) {
+                    _comicViewerKey.currentState?.jumpToPage(b.chapterIndex);
+                  } else {
+                    _pageController.jumpToPage(b.chapterIndex);
+                  }
+                },
+                onSelectChapter: (idx) {
+                  if (isPdf) {
+                    _pdfViewerKey.currentState?.jumpToPage(idx);
+                  } else if (isComic) {
+                    _comicViewerKey.currentState?.jumpToPage(idx);
+                  } else {
+                    _pageController.jumpToPage(idx);
+                  }
+                },
+              ),
               body: Stack(
                 children: [
                   // Base content: PDF Pro, Comic (CBZ), or Chapters PageView
@@ -531,6 +546,7 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
                                         if (isComic) {
                                           _comicViewerKey.currentState?.showThumbnailsSheet(context);
                                         } else if (isPdf) {
+                                          reader.pushReturnPosition();
                                           _pdfViewerKey.currentState?.showOutlineOrGoToPageDialog(context);
                                         } else {
                                           final selected = await showDialog<int>(
@@ -540,7 +556,8 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
                                               child: const ChapterPickerDialog(),
                                             ),
                                           );
-                                          if (selected != null) {
+                                          if (selected != null && selected != reader.currentChapterIndex) {
+                                            reader.pushReturnPosition();
                                             _pageController.jumpToPage(selected);
                                           }
                                         }
@@ -573,6 +590,31 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
                                         ),
                                       ),
                                     ),
+                                  ),
+                                  // 1-Tap Bookmark Ribbon (Text, PDF, and Comic)
+                                  Builder(
+                                    builder: (btnCtx) {
+                                      final isBookmarked = reader.activeBookmarkAtCurrentSpot != null;
+                                      return IconButton(
+                                        icon: Icon(
+                                          isBookmarked ? Icons.bookmark_rounded : Icons.bookmark_border_rounded,
+                                          color: isBookmarked ? AppTheme.primaryPinkDark : null,
+                                        ),
+                                        tooltip: isBookmarked ? 'Убрать закладку' : 'Поставить закладку',
+                                        onPressed: () async {
+                                          final added = await reader.toggleCurrentBookmark();
+                                          if (btnCtx.mounted) {
+                                            ScaffoldMessenger.of(btnCtx).showSnackBar(
+                                              SnackBar(
+                                                content: Text(added ? 'Закладка сохранена' : 'Закладка удалена'),
+                                                duration: const Duration(milliseconds: 900),
+                                                behavior: SnackBarBehavior.floating,
+                                              ),
+                                            );
+                                          }
+                                        },
+                                      );
+                                    },
                                   ),
                                   // Comic specific buttons OR PDF / standard book buttons
                                   if (isComic) ...[
@@ -653,6 +695,7 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
                                       switch (val) {
                                         case 'toc':
                                           if (isPdf) {
+                                            reader.pushReturnPosition();
                                             _pdfViewerKey.currentState?.showOutlineOrGoToPageDialog(context);
                                           } else {
                                             final selected = await showDialog<int>(
@@ -662,7 +705,8 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
                                                 child: const ChapterPickerDialog(),
                                               ),
                                             );
-                                            if (selected != null) {
+                                            if (selected != null && selected != reader.currentChapterIndex) {
+                                              reader.pushReturnPosition();
                                               _pageController.jumpToPage(selected);
                                             }
                                           }
@@ -958,6 +1002,7 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
                                                     if (isComic) {
                                                       _comicViewerKey.currentState?.showThumbnailsSheet(context);
                                                     } else if (isPdf) {
+                                                      reader.pushReturnPosition();
                                                       _pdfViewerKey.currentState?.showOutlineOrGoToPageDialog(context);
                                                     } else {
                                                       final selected = await showDialog<int>(
@@ -967,7 +1012,8 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
                                                           child: const ChapterPickerDialog(),
                                                         ),
                                                       );
-                                                      if (selected != null) {
+                                                      if (selected != null && selected != reader.currentChapterIndex) {
+                                                        reader.pushReturnPosition();
                                                         _pageController.jumpToPage(selected);
                                                       }
                                                     }
@@ -1074,6 +1120,78 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
                                     ),
                                   ),
                                 ),
+                              ),
+                            ),
+                          ),
+                        ),
+
+                      // Floating «Вернуться к месту чтения» Pill after jumps (TOC, Search, Bookmarks, Notes)
+                      if (reader.canJumpBack && reader.lastReturnPosition != null)
+                        AnimatedPositioned(
+                          duration: const Duration(milliseconds: 220),
+                          curve: Curves.easeOutCubic,
+                          left: 16,
+                          bottom: (totalNavUnits > 1 && reader.isMenuVisible) ? 148 : 34,
+                          child: Material(
+                            elevation: 6,
+                            borderRadius: BorderRadius.circular(24),
+                            color: Theme.of(context).cardColor.withValues(alpha: 0.96),
+                            child: Container(
+                              decoration: BoxDecoration(
+                                borderRadius: BorderRadius.circular(24),
+                                border: Border.all(
+                                  color: AppTheme.primaryPinkDark.withValues(alpha: 0.4),
+                                  width: 1.2,
+                                ),
+                              ),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  InkWell(
+                                    borderRadius: const BorderRadius.horizontal(left: Radius.circular(24)),
+                                    onTap: () {
+                                      final snap = reader.popAndJumpBack();
+                                      if (snap == null) return;
+                                      if (isPdf) {
+                                        _pdfViewerKey.currentState?.jumpToPage(snap.chapterIndex);
+                                      } else if (isComic) {
+                                        _comicViewerKey.currentState?.jumpToPage(snap.chapterIndex);
+                                      } else {
+                                        _pageController.jumpToPage(snap.chapterIndex);
+                                      }
+                                    },
+                                    child: Padding(
+                                      padding: const EdgeInsets.fromLTRB(12, 8, 6, 8),
+                                      child: Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          const Icon(Icons.undo_rounded, size: 16, color: AppTheme.primaryPinkDark),
+                                          const SizedBox(width: 6),
+                                          Text(
+                                            'Вернуться: ${reader.lastReturnPosition!.label}',
+                                            style: const TextStyle(
+                                              fontSize: 12,
+                                              fontWeight: FontWeight.w700,
+                                              color: AppTheme.primaryPinkDark,
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  ),
+                                  InkWell(
+                                    borderRadius: const BorderRadius.horizontal(right: Radius.circular(24)),
+                                    onTap: () => reader.dismissJumpBack(),
+                                    child: Padding(
+                                      padding: const EdgeInsets.fromLTRB(4, 8, 10, 8),
+                                      child: Icon(
+                                        Icons.close_rounded,
+                                        size: 15,
+                                        color: Theme.of(context).textTheme.bodySmall?.color?.withValues(alpha: 0.6),
+                                      ),
+                                    ),
+                                  ),
+                                ],
                               ),
                             ),
                           ),

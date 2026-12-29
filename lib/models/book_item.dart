@@ -185,3 +185,47 @@ class BookHighlight {
     );
   }
 }
+
+class BookBookmark {
+  final String id;
+  final String bookId;
+  final int chapterIndex;
+  final double scrollProgress;
+  final String chapterTitle;
+  final String? excerpt;
+  final DateTime createdAt;
+
+  BookBookmark({
+    required this.id,
+    required this.bookId,
+    required this.chapterIndex,
+    required this.scrollProgress,
+    required this.chapterTitle,
+    this.excerpt,
+    required this.createdAt,
+  });
+
+  Map<String, dynamic> toMap() {
+    return {
+      'id': id,
+      'bookId': bookId,
+      'chapterIndex': chapterIndex,
+      'scrollProgress': scrollProgress,
+      'chapterTitle': chapterTitle,
+      'excerpt': excerpt,
+      'createdAt': createdAt.toIso8601String(),
+    };
+  }
+
+  factory BookBookmark.fromMap(Map<String, dynamic> map) {
+    return BookBookmark(
+      id: map['id'],
+      bookId: map['bookId'],
+      chapterIndex: map['chapterIndex'] ?? 0,
+      scrollProgress: (map['scrollProgress'] as num?)?.toDouble() ?? 0.0,
+      chapterTitle: map['chapterTitle'] ?? 'Глава',
+      excerpt: map['excerpt'],
+      createdAt: DateTime.tryParse(map['createdAt'] ?? '') ?? DateTime.now(),
+    );
+  }
+}

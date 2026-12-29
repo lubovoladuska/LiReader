@@ -23,6 +23,18 @@ typedef ReaderProgressSyncCallback = void Function(
   int? totalChaptersOrPages,
 });
 
+class ReadingPositionSnapshot {
+  final int chapterIndex;
+  final double scrollProgress;
+  final String label;
+
+  const ReadingPositionSnapshot({
+    required this.chapterIndex,
+    required this.scrollProgress,
+    required this.label,
+  });
+}
+
 class ReaderProvider extends ChangeNotifier {
   final BookItem book;
   final ReaderProgressSyncCallback? onProgressSynced;
@@ -36,8 +48,12 @@ class ReaderProvider extends ChangeNotifier {
   double _chapterScrollProgress = 0.0;
   bool _isMenuVisible = true;
   List<BookHighlight> _highlights = [];
+  List<BookBookmark> _bookmarks = [];
   List<VocabularyItem> _vocabulary = [];
   ReaderThemeSettings _themeSettings = const ReaderThemeSettings();
+
+  /// Stack of positions before jumps (TOC, Search, Bookmarks, Notes) for the floating «Вернуться» pill.
+  final List<ReadingPositionSnapshot> _jumpBackStack = [];
 
   /// Lightweight notifier for bottom status bar % updates without rebuilding the chapter tree.
   final ValueNotifier<double> scrollProgressNotifier = ValueNotifier<double>(0.0);
@@ -48,6 +64,10 @@ class ReaderProvider extends ChangeNotifier {
   /// Emits incrementing search jump requests (`(chapterIndex, charOffset, token)`) so ChapterContentView scrolls to match.
   final ValueNotifier<(int, int, int)?> searchJumpNotifier = ValueNotifier<(int, int, int)?>(null);
   int _searchJumpToken = 0;
+
+  /// Emits `(chapterIndex, scrollProgress, token)` to restore a bookmark or return position.
+  final ValueNotifier<(int, double, int)?> positionRestoreNotifier = ValueNotifier<(int, double, int)?>(null);
+  int _positionRestoreToken = 0;
 
   /// Emits `(direction, token)` where direction is `+1` (forward) or `-1` (backward) from volume keys or desktop keyboard.
   final ValueNotifier<(int, int)?> stepNavigationNotifier = ValueNotifier<(int, int)?>(null);
@@ -137,6 +157,7 @@ class ReaderProvider extends ChangeNotifier {
     scrollProgressNotifier.dispose();
     pagedInfoNotifier.dispose();
     searchJumpNotifier.dispose();
+    positionRestoreNotifier.dispose();
     stepNavigationNotifier.dispose();
     super.dispose();
   }
@@ -153,8 +174,25 @@ class ReaderProvider extends ChangeNotifier {
   bool get isMenuVisible => _isMenuVisible;
 
   List<BookHighlight> get highlights => _highlights;
+  List<BookBookmark> get bookmarks => _bookmarks;
   List<VocabularyItem> get vocabulary => _vocabulary;
   ReaderThemeSettings get themeSettings => _themeSettings;
+
+  bool get canJumpBack => _jumpBackStack.isNotEmpty;
+  ReadingPositionSnapshot? get lastReturnPosition => _jumpBackStack.isNotEmpty ? _jumpBackStack.last : null;
+
+  String get currentChapterTitle {
+    if (book.format == BookFormat.pdf) {
+      return 'Стр. ${_currentChapterIndex + 1} из $pdfTotalPages';
+    }
+    final chapters = _parsedData?.chapters;
+    if (chapters == null || chapters.isEmpty || _currentChapterIndex >= chapters.length) {
+      return 'Глава ${_currentChapterIndex + 1}';
+    }
+    return book.format == BookFormat.cbz
+        ? 'Стр. ${_currentChapterIndex + 1} из ${chapters.length}'
+        : chapters[_currentChapterIndex].title;
+  }
 
   // Backwards compatibility shortcuts
   double get fontSize => _themeSettings.fontSize;
@@ -256,6 +294,7 @@ class ReaderProvider extends ChangeNotifier {
       final results = await Future.wait([
         BookParserService.parseBook(book),
         _dbHelper.getHighlightsForBook(book.id),
+        _dbHelper.getBookmarksForBook(book.id),
         _dbHelper.getVocabularyItems(bookId: book.id),
         _dbHelper.getCompletedChapterIndices(book.id),
       ]);
@@ -263,8 +302,9 @@ class ReaderProvider extends ChangeNotifier {
 
       _parsedData = results[0] as BookParsedData;
       _highlights = results[1] as List<BookHighlight>;
-      _vocabulary = results[2] as List<VocabularyItem>;
-      _completedChapterIndices = results[3] as Set<int>;
+      _bookmarks = results[2] as List<BookBookmark>;
+      _vocabulary = results[3] as List<VocabularyItem>;
+      _completedChapterIndices = results[4] as Set<int>;
 
       // Clamp chapter index (except PDF where total pages is discovered when PdfViewer opens)
       if (book.format != BookFormat.pdf && _currentChapterIndex >= totalChapters) {
@@ -530,8 +570,12 @@ class ReaderProvider extends ChangeNotifier {
 
   void goToSearchResult(int index) {
     if (index >= 0 && index < _searchResults.length) {
+      final isFirstJump = _searchJumpToken == 0 || searchJumpNotifier.value == null;
       _currentSearchIndex = index;
       final target = _searchResults[index];
+      if (isFirstJump || target.chapterIndex != _currentChapterIndex) {
+        pushReturnPosition();
+      }
       if (target.chapterIndex != _currentChapterIndex) {
         setChapter(target.chapterIndex);
       }
@@ -980,6 +1024,124 @@ class ReaderProvider extends ChangeNotifier {
     _safeNotifyListeners();
   }
 
+  // --- Bookmarks (1-Tap Ribbon) & Jump-Back Navigation Stack ---
+
+  BookBookmark? get activeBookmarkAtCurrentSpot {
+    final isPagedDoc = book.format == BookFormat.pdf || book.format == BookFormat.cbz;
+    for (final b in _bookmarks) {
+      if (b.chapterIndex != _currentChapterIndex) continue;
+      if (isPagedDoc || (b.scrollProgress - _chapterScrollProgress).abs() <= 0.04) {
+        return b;
+      }
+    }
+    return null;
+  }
+
+  String? _buildCurrentExcerpt() {
+    if (book.format == BookFormat.pdf || book.format == BookFormat.cbz) return null;
+    final paragraphs = getChapterParagraphs(_currentChapterIndex);
+    if (paragraphs.isEmpty) return null;
+    final idx = ((paragraphs.length - 1) * _chapterScrollProgress).round().clamp(0, paragraphs.length - 1);
+    final raw = paragraphs[idx].trim().replaceAll(RegExp(r'\s+'), ' ');
+    if (raw.isEmpty) return null;
+    return raw.length > 90 ? '${raw.substring(0, 90)}…' : raw;
+  }
+
+  Future<bool> toggleCurrentBookmark() async {
+    final existing = activeBookmarkAtCurrentSpot;
+    if (existing != null) {
+      await deleteBookmark(existing.id);
+      return false;
+    }
+    final bookmark = BookBookmark(
+      id: _uuid.v4(),
+      bookId: book.id,
+      chapterIndex: _currentChapterIndex,
+      scrollProgress: _chapterScrollProgress.clamp(0.0, 1.0),
+      chapterTitle: currentChapterTitle,
+      excerpt: _buildCurrentExcerpt(),
+      createdAt: DateTime.now(),
+    );
+    if (_sessionAutoFlushTimer != null) {
+      await _dbHelper.insertBookmark(bookmark);
+    }
+    if (_isDisposed) return true;
+    _bookmarks.insert(0, bookmark);
+    _safeNotifyListeners();
+    return true;
+  }
+
+  Future<void> deleteBookmark(String id) async {
+    if (_sessionAutoFlushTimer != null) {
+      await _dbHelper.deleteBookmark(id);
+    }
+    if (_isDisposed) return;
+    _bookmarks.removeWhere((b) => b.id == id);
+    _safeNotifyListeners();
+  }
+
+  void pushReturnPosition() {
+    final isPagedDoc = book.format == BookFormat.pdf || book.format == BookFormat.cbz;
+    final label = isPagedDoc
+        ? 'Стр. ${_currentChapterIndex + 1}'
+        : 'Гл. ${_currentChapterIndex + 1} (${(_chapterScrollProgress * 100).round()}%)';
+
+    if (_jumpBackStack.isNotEmpty) {
+      final top = _jumpBackStack.last;
+      if (top.chapterIndex == _currentChapterIndex &&
+          (top.scrollProgress - _chapterScrollProgress).abs() < 0.04) {
+        return;
+      }
+    }
+    if (_jumpBackStack.length >= 10) {
+      _jumpBackStack.removeAt(0);
+    }
+    _jumpBackStack.add(ReadingPositionSnapshot(
+      chapterIndex: _currentChapterIndex,
+      scrollProgress: _chapterScrollProgress,
+      label: label,
+    ));
+    _safeNotifyListeners();
+  }
+
+  void dismissJumpBack() {
+    if (_jumpBackStack.isEmpty) return;
+    _jumpBackStack.clear();
+    _safeNotifyListeners();
+  }
+
+  ReadingPositionSnapshot? popAndJumpBack() {
+    if (_jumpBackStack.isEmpty) return null;
+    final snap = _jumpBackStack.removeLast();
+    _chapterSavedProgress[snap.chapterIndex] = snap.scrollProgress;
+    if (book.format != BookFormat.pdf) {
+      setChapter(snap.chapterIndex);
+    } else {
+      _currentChapterIndex = snap.chapterIndex;
+      _chapterScrollProgress = snap.scrollProgress;
+      scrollProgressNotifier.value = snap.scrollProgress;
+    }
+    _positionRestoreToken++;
+    positionRestoreNotifier.value = (snap.chapterIndex, snap.scrollProgress, _positionRestoreToken);
+    _safeNotifyListeners();
+    return snap;
+  }
+
+  void jumpToBookmark(BookBookmark bookmark) {
+    pushReturnPosition();
+    _chapterSavedProgress[bookmark.chapterIndex] = bookmark.scrollProgress;
+    if (book.format != BookFormat.pdf) {
+      setChapter(bookmark.chapterIndex);
+    } else {
+      _currentChapterIndex = bookmark.chapterIndex;
+      _chapterScrollProgress = bookmark.scrollProgress;
+      scrollProgressNotifier.value = bookmark.scrollProgress;
+    }
+    _positionRestoreToken++;
+    positionRestoreNotifier.value = (bookmark.chapterIndex, bookmark.scrollProgress, _positionRestoreToken);
+    _safeNotifyListeners();
+  }
+
   // --- Vocabulary / Dictionary ---
 
   Future<void> saveVocabularyWord({
@@ -1047,13 +1209,18 @@ class ReaderProvider extends ChangeNotifier {
     });
   }
 
-  void startTts({int startParagraph = 0}) {
+  void startTts({int? startParagraph}) {
     final paragraphs = getChapterParagraphs(_currentChapterIndex);
     if (paragraphs.isEmpty) return;
 
+    final resolvedStart = startParagraph ??
+        ((paragraphs.length - 1) * _chapterScrollProgress).round().clamp(0, paragraphs.length - 1);
+
     TtsService.instance.playChapter(
       paragraphs,
-      startIndex: startParagraph,
+      startIndex: resolvedStart,
+      bookTitle: book.title,
+      chapterTitle: currentChapterTitle,
       onChapterFinished: () {
         if (!_isDisposed && _currentChapterIndex + 1 < totalChapters) {
           setChapter(_currentChapterIndex + 1, resetChapterProgress: true);

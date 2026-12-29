@@ -103,6 +103,7 @@ class _ChapterContentViewState extends State<ChapterContentView> {
   DateTime _lastMenuToggleTime = DateTime.fromMillisecondsSinceEpoch(0);
   int _lastHandledSearchToken = -1;
   int _lastHandledStepNavToken = -1;
+  int _lastHandledRestoreToken = -1;
 
   static final RegExp _footnoteRegex = RegExp(r'\[(?:\*+|\d+|[a-zA-Z0-9_\-]+)\]');
 
@@ -205,6 +206,7 @@ class _ChapterContentViewState extends State<ChapterContentView> {
     _scrollController.addListener(_onScroll);
     TtsService.instance.currentParagraphNotifier.addListener(_onTtsParagraphChanged);
     _reader.searchJumpNotifier.addListener(_onSearchJumpRequested);
+    _reader.positionRestoreNotifier.addListener(_onPositionRestoreRequested);
     _reader.stepNavigationNotifier.addListener(_onStepNavigationRequested);
 
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -241,6 +243,31 @@ class _ChapterContentViewState extends State<ChapterContentView> {
     }
     _lastHandledSearchToken = jump.$3;
     _jumpToCharOffset(jump.$2, animate: true);
+  }
+
+  void _onPositionRestoreRequested() {
+    if (!mounted) return;
+    final req = _reader.positionRestoreNotifier.value;
+    if (req == null || req.$1 != widget.chapterIndex || req.$3 == _lastHandledRestoreToken) {
+      return;
+    }
+    _lastHandledRestoreToken = req.$3;
+    final frac = req.$2.clamp(0.0, 1.0);
+
+    if (_reader.themeSettings.layoutMode == ReaderLayoutMode.paged && _cachedPages.isNotEmpty) {
+      final targetPage = ((_cachedPages.length - 1) * frac).round().clamp(0, _cachedPages.length - 1);
+      _goToPagedIndex(targetPage, animate: true);
+      return;
+    }
+
+    if (!_scrollController.hasClients) return;
+    final max = _scrollController.position.maxScrollExtent;
+    if (max <= 0) return;
+    _scrollController.animateTo(
+      (frac * max).clamp(0.0, max),
+      duration: const Duration(milliseconds: 300),
+      curve: Curves.easeOutCubic,
+    );
   }
 
   void _jumpToCharOffset(int charOffset, {required bool animate}) {
@@ -347,6 +374,7 @@ class _ChapterContentViewState extends State<ChapterContentView> {
   @override
   void dispose() {
     _reader.stepNavigationNotifier.removeListener(_onStepNavigationRequested);
+    _reader.positionRestoreNotifier.removeListener(_onPositionRestoreRequested);
     _reader.searchJumpNotifier.removeListener(_onSearchJumpRequested);
     TtsService.instance.currentParagraphNotifier.removeListener(_onTtsParagraphChanged);
     _scrollController.removeListener(_onScroll);
@@ -900,6 +928,32 @@ class _ChapterContentViewState extends State<ChapterContentView> {
               contextSnippet: snippet,
               reader: reader,
             );
+          },
+          onSpeakFromHere: () {
+            final captured = selectedText;
+            selectableRegionState.hideToolbar();
+            selectableRegionState.clearSelection();
+
+            int targetParaIdx = 0;
+            final paragraphs = _getParagraphs();
+            for (final p in paragraphs) {
+              if (p.rawText.contains(captured)) {
+                targetParaIdx = p.index;
+                break;
+              }
+            }
+            if (targetParaIdx == 0) {
+              final charIdx = sanitizedContent.indexOf(captured);
+              if (charIdx > 0) {
+                for (final p in paragraphs) {
+                  if (charIdx >= p.charStart && charIdx <= p.charEnd) {
+                    targetParaIdx = p.index;
+                    break;
+                  }
+                }
+              }
+            }
+            reader.startTts(startParagraph: targetParaIdx);
           },
         ),
       ],
