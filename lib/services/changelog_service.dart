@@ -32,10 +32,73 @@ class ChangelogService {
   /// History of all releases. Add new versions to the top of this list.
   static const List<ReleaseNote> releases = [
     ReleaseNote(
+      version: '1.10.0',
+      date: 'Декабрь 2026',
+      headline:
+          'Движок чтения 2.0, типографика, защита глаз, PDF Про, TTS 2.0 и WebDAV-синхронизация',
+      isLatest: true,
+      items: [
+        ChangelogItem(
+          icon: Icons.bolt_rounded,
+          title: 'Движок чтения 2.0: быстрый скролл и постраничный режим',
+          description:
+              'Виртуализированный вертикальный скролл по абзацам (ListView.builder) по умолчанию без лагов даже в огромных многотомниках + классический постраничный режим («Стр. X из Y») с листанием тапами и свайпами.',
+        ),
+        ChangelogItem(
+          icon: Icons.font_download_rounded,
+          title: 'Оффлайн-типографика и свои шрифты',
+          description:
+              'Встроены 5 премиальных кириллических шрифтов (Literata, PT Serif, Merriweather, Inter, JetBrains Mono) без зависимости от интернета, добавлен импорт любых .ttf/.otf, мягкие переносы слов (RU/EN), настройка красной строки и отступов между абзацами.',
+        ),
+        ChangelogItem(
+          icon: Icons.visibility_rounded,
+          title: 'Комфорт для глаз, яркость и кнопки громкости',
+          description:
+              'Экран больше не гаснет во время чтения (Wakelock), добавлен плавный жест регулировки яркости по левому краю с индикатором, тёплый фильтр синего света, перелистывание кнопками громкости на Android и горячие клавиши на ПК (Space, PageUp/PageDown, стрелки, Esc).',
+        ),
+        ChangelogItem(
+          icon: Icons.picture_as_pdf_rounded,
+          title: 'PDF-ридер Про',
+          description:
+              'Полное сохранение и восстановление текущей страницы, встроенное оглавление (PDF Outline), слайдер быстрой перемотки и цветовые фильтры для комфортного чтения — Оригинал, Сепия и Ночь.',
+        ),
+        ChangelogItem(
+          icon: Icons.bookmark_added_rounded,
+          title: 'Закладки в 1 тап и кнопка возврата',
+          description:
+              'Мгновенное добавление закладок прямо из шапки читалки, умная кнопка «↩ Вернуться к месту чтения» после переходов по оглавлению/поиску, обновлённая 3-вкладочная панель (Закладки, Заметки, Цитаты) и экспорт всего конспекта книги в Markdown (.md) или .txt.',
+        ),
+        ChangelogItem(
+          icon: Icons.record_voice_over_rounded,
+          title: 'Озвучка TTS 2.0',
+          description:
+              'Выбор голоса, высоты тона и скорости с сохранением настроек, запуск «Читать вслух с этого абзаца» по долгому нажатию, а также управление воспроизведением со шторки уведомлений и кнопок Bluetooth-гарнитуры.',
+        ),
+        ChangelogItem(
+          icon: Icons.library_books_rounded,
+          title: 'Библиотека 2.0 и дневная цель',
+          description:
+              'Массовый импорт нескольких книг и рекурсивное сканирование целых папок, ручная смена обложки книги из галереи и виджет «Дневная цель чтения» на главном экране и в статистике.',
+        ),
+        ChangelogItem(
+          icon: Icons.cloud_sync_rounded,
+          title: 'Полный ZIP-бэкап и WebDAV-синхронизация',
+          description:
+              'Резервное копирование всей библиотеки, закладок, цитат и обложек в единый .zip-архив + двусторонняя облачная синхронизация прогресса и заметок через WebDAV (Яндекс.Диск, Nextcloud, OwnCloud и др.).',
+        ),
+        ChangelogItem(
+          icon: Icons.auto_fix_high_rounded,
+          title: 'Многотомники FB2, кодировка CP1251 и скорость',
+          description:
+              'Исправлен разбор многотомных FB2 (вложенные <section> и несколько <body>), исправлена кодировка Windows-1251 в TXT, парсинг перенесён в фоновый Isolate, а база данных обновлена до v8 с индексами для мгновенного отклика.',
+        ),
+      ],
+    ),
+    ReleaseNote(
       version: '1.3.0',
       date: 'Октябрь 2026',
       headline: 'Всплывающие сноски в 1 касание и Фоновый Эмбиент (Звуки уюта)',
-      isLatest: true,
+      isLatest: false,
       items: [
         ChangelogItem(
           icon: Icons.menu_book_rounded,
