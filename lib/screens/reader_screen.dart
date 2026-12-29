@@ -948,13 +948,24 @@ class _ReaderScreenState extends State<ReaderScreen> with WidgetsBindingObserver
                                     return Row(
                                       mainAxisAlignment: MainAxisAlignment.spaceBetween,
                                       children: [
-                                        Text(
-                                          isComic
-                                              ? 'Стр. ${reader.currentChapterIndex + 1} из ${chapters.length} • ${((reader.currentChapterIndex + 1) / (chapters.isEmpty ? 1 : chapters.length) * 100).toInt()}%'
-                                              : (chapters.isNotEmpty
-                                                  ? 'Гл. ${reader.currentChapterIndex + 1} из ${chapters.length} • ${(liveScrollProgress * 100).toInt()}%'
-                                                  : '${(liveScrollProgress * 100).toInt()}%'),
-                                          style: statusStyle,
+                                        ValueListenableBuilder<(int, int)?>(
+                                          valueListenable: reader.pagedInfoNotifier,
+                                          builder: (context, pagedInfo, _) {
+                                            final String leftLabel;
+                                            if (isComic) {
+                                              leftLabel =
+                                                  'Стр. ${reader.currentChapterIndex + 1} из ${chapters.length} • ${((reader.currentChapterIndex + 1) / (chapters.isEmpty ? 1 : chapters.length) * 100).toInt()}%';
+                                            } else if (pagedInfo != null && chapters.isNotEmpty) {
+                                              leftLabel =
+                                                  'Стр. ${pagedInfo.$1} из ${pagedInfo.$2} • Гл. ${reader.currentChapterIndex + 1}/${chapters.length}';
+                                            } else if (chapters.isNotEmpty) {
+                                              leftLabel =
+                                                  'Гл. ${reader.currentChapterIndex + 1} из ${chapters.length} • ${(liveScrollProgress * 100).toInt()}%';
+                                            } else {
+                                              leftLabel = '${(liveScrollProgress * 100).toInt()}%';
+                                            }
+                                            return Text(leftLabel, style: statusStyle);
+                                          },
                                         ),
                                         Row(
                                           mainAxisSize: MainAxisSize.min,

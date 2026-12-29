@@ -155,7 +155,7 @@ class _WallpaperCustomizationScreenState extends State<WallpaperCustomizationScr
                         chapterTitle,
                         textAlign: settings.textAlign,
                         style: TextStyle(
-                          fontFamily: settings.fontFamily.fontFamily,
+                          fontFamily: settings.effectiveFontFamily,
                           fontSize: settings.fontSize * 1.3,
                           fontWeight: FontWeight.bold,
                           letterSpacing: settings.letterSpacing,
@@ -167,7 +167,7 @@ class _WallpaperCustomizationScreenState extends State<WallpaperCustomizationScr
                         'Чтение — это путешествие в другие миры, не выходя из комнаты. Каждая страница открывает новые горизонты мысли и вдохновения.',
                         textAlign: settings.textAlign,
                         style: TextStyle(
-                          fontFamily: settings.fontFamily.fontFamily,
+                          fontFamily: settings.effectiveFontFamily,
                           fontSize: settings.fontSize,
                           height: settings.lineHeight,
                           letterSpacing: settings.letterSpacing,
@@ -179,7 +179,7 @@ class _WallpaperCustomizationScreenState extends State<WallpaperCustomizationScr
                         'Настройте контраст, размытие и ориентацию обоев прямо сейчас, чтобы ваши глаза отдыхали во время чтения любимых книг.',
                         textAlign: settings.textAlign,
                         style: TextStyle(
-                          fontFamily: settings.fontFamily.fontFamily,
+                          fontFamily: settings.effectiveFontFamily,
                           fontSize: settings.fontSize,
                           height: settings.lineHeight,
                           letterSpacing: settings.letterSpacing,

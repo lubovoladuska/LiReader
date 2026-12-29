@@ -12,6 +12,7 @@ import '../models/reader_theme_settings.dart';
 import '../models/search_result.dart';
 import '../models/vocabulary_item.dart';
 import '../services/book_parser_service.dart';
+import '../services/custom_font_service.dart';
 import '../services/database_helper.dart';
 import '../services/tts_service.dart';
 
@@ -39,6 +40,9 @@ class ReaderProvider extends ChangeNotifier {
 
   /// Lightweight notifier for bottom status bar % updates without rebuilding the chapter tree.
   final ValueNotifier<double> scrollProgressNotifier = ValueNotifier<double>(0.0);
+
+  /// Emits `(currentPage1Based, totalPagesInChapter)` when in `ReaderLayoutMode.paged`, or `null` in scroll mode.
+  final ValueNotifier<(int, int)?> pagedInfoNotifier = ValueNotifier<(int, int)?>(null);
 
   /// Emits incrementing search jump requests (`(chapterIndex, charOffset, token)`) so ChapterContentView scrolls to match.
   final ValueNotifier<(int, int, int)?> searchJumpNotifier = ValueNotifier<(int, int, int)?>(null);
@@ -75,6 +79,7 @@ class ReaderProvider extends ChangeNotifier {
   ReaderProvider({
     required this.book,
     this.onProgressSynced,
+    @visibleForTesting bool skipAsyncInitForTest = false,
   }) {
     _currentChapterIndex = book.currentChapterOrPage;
     if (book.scrollProgress > 0) {
@@ -85,8 +90,12 @@ class ReaderProvider extends ChangeNotifier {
       }
     }
     _sessionStartTime = DateTime.now();
-    _sessionAutoFlushTimer = Timer.periodic(const Duration(seconds: 45), (_) => _flushReadingSession());
-    _init();
+    if (skipAsyncInitForTest) {
+      _isLoading = false;
+    } else {
+      _sessionAutoFlushTimer = Timer.periodic(const Duration(seconds: 45), (_) => _flushReadingSession());
+      _init();
+    }
   }
 
   void _safeNotifyListeners() {
@@ -113,6 +122,7 @@ class ReaderProvider extends ChangeNotifier {
     _sleepTimer?.cancel();
     flushPendingState();
     scrollProgressNotifier.dispose();
+    pagedInfoNotifier.dispose();
     searchJumpNotifier.dispose();
     super.dispose();
   }
@@ -189,13 +199,20 @@ class ReaderProvider extends ChangeNotifier {
     _wordCountCache.clear();
     _safeNotifyListeners();
     try {
-      // 1. Immediately load persisted theme settings first so UI & background are ready
+      // 1. Immediately load custom fonts & persisted theme settings so UI & background are ready
+      await CustomFontService.instance.ensureInitialized();
       final settingsJson = await _dbHelper.getSetting('reader_theme_settings');
       if (_isDisposed) return;
       if (settingsJson != null) {
         try {
           final map = json.decode(settingsJson) as Map<String, dynamic>;
           var settings = ReaderThemeSettings.fromMap(map);
+          if (settings.hasCustomFont) {
+            final exists = CustomFontService.instance.fonts.any((f) => f.familyName == settings.customFontFamily);
+            if (!exists) {
+              settings = settings.copyWith(clearCustomFont: true);
+            }
+          }
           if (settings.backgroundImagePath != null && !settings.isAssetBackground) {
             final bgFile = File(settings.backgroundImagePath!);
             if (!bgFile.existsSync()) {
@@ -264,6 +281,7 @@ class ReaderProvider extends ChangeNotifier {
   }
 
   void _persistSettings() {
+    if (_sessionAutoFlushTimer == null) return; // Skip DB writes in pure widget tests
     try {
       final jsonStr = json.encode(_themeSettings.toMap());
       _dbHelper.saveSetting('reader_theme_settings', jsonStr);
@@ -381,6 +399,7 @@ class ReaderProvider extends ChangeNotifier {
   // --- Reading Session Tracking & Idle Detection ---
 
   void _flushReadingSession() {
+    if (_sessionAutoFlushTimer == null) return;
     final now = DateTime.now();
     final idleSeconds = now.difference(_lastUserActivityTime).inSeconds;
     final totalElapsed = now.difference(_sessionStartTime).inSeconds;
@@ -576,15 +595,66 @@ class ReaderProvider extends ChangeNotifier {
   }
 
   void setParagraphSpacing(double spacing) {
-    _themeSettings = _themeSettings.copyWith(paragraphSpacing: spacing.clamp(8.0, 36.0));
+    _themeSettings = _themeSettings.copyWith(paragraphSpacing: spacing.clamp(4.0, 36.0));
     _persistSettings();
-    notifyListeners();
+    _safeNotifyListeners();
+  }
+
+  void setFirstLineIndent(double indent) {
+    _themeSettings = _themeSettings.copyWith(firstLineIndent: indent.clamp(0.0, 40.0));
+    _persistSettings();
+    _safeNotifyListeners();
+  }
+
+  void setEnableHyphenation(bool enabled) {
+    _themeSettings = _themeSettings.copyWith(enableHyphenation: enabled);
+    _persistSettings();
+    _safeNotifyListeners();
+  }
+
+  void setLayoutMode(ReaderLayoutMode mode) {
+    if (_themeSettings.layoutMode == mode) return;
+    if (mode == ReaderLayoutMode.scroll) {
+      pagedInfoNotifier.value = null;
+    }
+    _themeSettings = _themeSettings.copyWith(layoutMode: mode);
+    _persistSettings();
+    _safeNotifyListeners();
   }
 
   void setFontFamily(ReaderFontFamily family) {
-    _themeSettings = _themeSettings.copyWith(fontFamily: family);
+    _themeSettings = _themeSettings.copyWith(
+      fontFamily: family,
+      clearCustomFont: true,
+    );
     _persistSettings();
-    notifyListeners();
+    _safeNotifyListeners();
+  }
+
+  void setCustomFontFamily(String familyName) {
+    _themeSettings = _themeSettings.copyWith(customFontFamily: familyName);
+    _persistSettings();
+    _safeNotifyListeners();
+  }
+
+  Future<CustomReaderFont?> importAndSelectCustomFont() async {
+    final imported = await CustomFontService.instance.pickAndImportFont();
+    if (imported != null && !_isDisposed) {
+      _themeSettings = _themeSettings.copyWith(customFontFamily: imported.familyName);
+      _persistSettings();
+      _safeNotifyListeners();
+    }
+    return imported;
+  }
+
+  Future<void> removeCustomFont(String familyName) async {
+    await CustomFontService.instance.removeCustomFont(familyName);
+    if (_isDisposed) return;
+    if (_themeSettings.customFontFamily == familyName) {
+      _themeSettings = _themeSettings.copyWith(clearCustomFont: true);
+      _persistSettings();
+    }
+    _safeNotifyListeners();
   }
 
   void setTextAlign(TextAlign align) {

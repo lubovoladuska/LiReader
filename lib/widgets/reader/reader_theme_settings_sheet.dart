@@ -4,6 +4,8 @@ import 'package:flutter/material.dart';
 import '../../models/reader_theme_settings.dart';
 import '../../providers/reader_provider.dart';
 import '../../screens/wallpaper_customization_screen.dart';
+import '../../services/custom_font_service.dart';
+import '../../services/hyphenation_service.dart';
 import '../../theme/app_theme.dart';
 
 class ReaderThemeSettingsSheet extends StatelessWidget {
@@ -162,12 +164,28 @@ class ReaderThemeSettingsSheet extends StatelessWidget {
                               ],
                             ),
                             const SizedBox(height: 10),
-                            Text(
-                              '«Книга — это мечта, которую вы держите в руках.»',
+                            Text.rich(
+                              TextSpan(
+                                children: [
+                                  if (settings.firstLineIndent > 0 && settings.textAlign != TextAlign.center)
+                                    WidgetSpan(
+                                      alignment: PlaceholderAlignment.baseline,
+                                      baseline: TextBaseline.alphabetic,
+                                      child: SizedBox(width: settings.firstLineIndent * 0.8),
+                                    ),
+                                  TextSpan(
+                                    text: settings.enableHyphenation
+                                        ? HyphenationService.hyphenateText(
+                                            '«Книга — это удивительное путешествие в воображаемые миры, которое вы бережно держите в своих руках.»',
+                                          )
+                                        : '«Книга — это удивительное путешествие в воображаемые миры, которое вы бережно держите в своих руках.»',
+                                  ),
+                                ],
+                              ),
                               textAlign: settings.textAlign,
                               style: TextStyle(
-                                fontFamily: settings.fontFamily.fontFamily,
-                                fontSize: settings.fontSize * 0.95,
+                                fontFamily: settings.effectiveFontFamily,
+                                fontSize: settings.fontSize * 0.9,
                                 height: settings.lineHeight,
                                 letterSpacing: settings.letterSpacing,
                                 color: settings.activeText,
@@ -571,18 +589,146 @@ class ReaderThemeSettingsSheet extends StatelessWidget {
               const Divider(height: 1),
               const SizedBox(height: 18),
 
-              // 2. Font Family
-              const Text('ШРИФТОВАЯ ГАРНИТУРА', style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold, letterSpacing: 0.8, color: Colors.grey)),
+              // 1.5 Reading Layout Mode (Vertical Scroll by default vs Classic Book Pagination)
+              const Text(
+                'РЕЖИМ ЛИСТАНИЯ',
+                style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold, letterSpacing: 0.8, color: Colors.grey),
+              ),
               const SizedBox(height: 10),
-              SegmentedButton<ReaderFontFamily>(
-                segments: ReaderFontFamily.values.map((f) {
-                  return ButtonSegment(
-                    value: f,
-                    label: Text(f.label, style: TextStyle(fontFamily: f.fontFamily, fontSize: 13)),
-                  );
-                }).toList(),
-                selected: {settings.fontFamily},
-                onSelectionChanged: (set) => reader.setFontFamily(set.first),
+              SizedBox(
+                width: double.infinity,
+                child: SegmentedButton<ReaderLayoutMode>(
+                  segments: const [
+                    ButtonSegment(
+                      value: ReaderLayoutMode.scroll,
+                      icon: Icon(Icons.swap_vert_rounded, size: 18),
+                      label: Text('Вертикальный скролл', style: TextStyle(fontSize: 12.5)),
+                    ),
+                    ButtonSegment(
+                      value: ReaderLayoutMode.paged,
+                      icon: Icon(Icons.auto_stories_rounded, size: 18),
+                      label: Text('Постранично', style: TextStyle(fontSize: 12.5)),
+                    ),
+                  ],
+                  selected: {settings.layoutMode},
+                  onSelectionChanged: (set) => reader.setLayoutMode(set.first),
+                ),
+              ),
+              if (settings.layoutMode == ReaderLayoutMode.paged) ...[
+                const SizedBox(height: 6),
+                Text(
+                  'Листайте страницы нажатием по правому/левому краю экрана или свайпом вбок.',
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    color: isDark ? Colors.white60 : Colors.black54,
+                  ),
+                ),
+              ],
+
+              const SizedBox(height: 22),
+
+              // 2. Font Family (5 Built-in Offline Book Fonts + Custom .TTF / .OTF Import)
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  const Text(
+                    'ШРИФТОВАЯ ГАРНИТУРА',
+                    style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold, letterSpacing: 0.8, color: Colors.grey),
+                  ),
+                  TextButton.icon(
+                    style: TextButton.styleFrom(
+                      visualDensity: VisualDensity.compact,
+                      foregroundColor: AppTheme.primaryPinkDark,
+                    ),
+                    icon: const Icon(Icons.upload_file_rounded, size: 16),
+                    label: const Text('+ Свой .ttf / .otf', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
+                    onPressed: () async {
+                      final imported = await reader.importAndSelectCustomFont();
+                      if (context.mounted && imported != null) {
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          SnackBar(
+                            content: Text('Шрифт «${imported.displayName}» успешно подключён!'),
+                            backgroundColor: Colors.green.shade700,
+                          ),
+                        );
+                      }
+                    },
+                  ),
+                ],
+              ),
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  ...ReaderFontFamily.values.map((f) {
+                    final isSelected = !settings.hasCustomFont && settings.fontFamily == f;
+                    return InkWell(
+                      onTap: () => reader.setFontFamily(f),
+                      borderRadius: BorderRadius.circular(12),
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                        decoration: BoxDecoration(
+                          color: isSelected
+                              ? AppTheme.primaryPinkDark.withValues(alpha: 0.14)
+                              : (isDark ? Colors.white.withValues(alpha: 0.05) : Colors.black.withValues(alpha: 0.03)),
+                          borderRadius: BorderRadius.circular(12),
+                          border: Border.all(
+                            color: isSelected ? AppTheme.primaryPinkDark : (isDark ? Colors.white12 : Colors.black12),
+                            width: isSelected ? 2 : 1,
+                          ),
+                        ),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Text(
+                              f.label,
+                              style: TextStyle(
+                                fontFamily: f.fontFamily,
+                                fontSize: 13.5,
+                                fontWeight: isSelected ? FontWeight.bold : FontWeight.w600,
+                                color: isSelected ? AppTheme.primaryPinkDark : null,
+                              ),
+                            ),
+                            Text(
+                              f.subtitle,
+                              style: TextStyle(
+                                fontSize: 10,
+                                color: isDark ? Colors.white54 : Colors.black54,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    );
+                  }),
+                  ...CustomFontService.instance.fonts.map((cf) {
+                    final isSelected = settings.customFontFamily == cf.familyName;
+                    return InputChip(
+                      selected: isSelected,
+                      showCheckmark: false,
+                      selectedColor: AppTheme.primaryPinkDark.withValues(alpha: 0.18),
+                      side: BorderSide(
+                        color: isSelected ? AppTheme.primaryPinkDark : (isDark ? Colors.white24 : Colors.black12),
+                        width: isSelected ? 2 : 1,
+                      ),
+                      label: Text(
+                        cf.displayName,
+                        style: TextStyle(
+                          fontFamily: cf.familyName,
+                          fontSize: 13,
+                          fontWeight: isSelected ? FontWeight.bold : FontWeight.w500,
+                          color: isSelected ? AppTheme.primaryPinkDark : null,
+                        ),
+                      ),
+                      onSelected: (_) => reader.setCustomFontFamily(cf.familyName),
+                      deleteIcon: const Icon(Icons.close_rounded, size: 15),
+                      deleteButtonTooltipMessage: 'Удалить шрифт',
+                      onDeleted: () => reader.removeCustomFont(cf.familyName),
+                    );
+                  }),
+                ],
               ),
 
               const SizedBox(height: 20),
@@ -620,7 +766,44 @@ class ReaderThemeSettingsSheet extends StatelessWidget {
                 onChanged: (val) => reader.setLineHeight(val),
               ),
 
-              // 5. Letter Spacing Slider
+              // 5. First-Line Indent (Красная строка)
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  const Text('Красная строка (отступ абзаца)', style: TextStyle(fontWeight: FontWeight.w600, fontSize: 14)),
+                  Text(
+                    settings.firstLineIndent <= 0.5 ? 'Выкл' : '${settings.firstLineIndent.toInt()} px',
+                    style: const TextStyle(fontWeight: FontWeight.bold, color: AppTheme.primaryPinkDark),
+                  ),
+                ],
+              ),
+              Slider(
+                value: settings.firstLineIndent,
+                min: 0.0,
+                max: 40.0,
+                divisions: 10,
+                activeColor: AppTheme.primaryPinkDark,
+                onChanged: (val) => reader.setFirstLineIndent(val),
+              ),
+
+              // 6. Paragraph Spacing Slider
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  const Text('Интервал между абзацами', style: TextStyle(fontWeight: FontWeight.w600, fontSize: 14)),
+                  Text('${settings.paragraphSpacing.toInt()} px', style: const TextStyle(fontWeight: FontWeight.bold, color: AppTheme.primaryPinkDark)),
+                ],
+              ),
+              Slider(
+                value: settings.paragraphSpacing,
+                min: 4.0,
+                max: 36.0,
+                divisions: 16,
+                activeColor: AppTheme.primaryPinkDark,
+                onChanged: (val) => reader.setParagraphSpacing(val),
+              ),
+
+              // 7. Letter Spacing Slider
               Row(
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
@@ -637,11 +820,11 @@ class ReaderThemeSettingsSheet extends StatelessWidget {
                 onChanged: (val) => reader.setLetterSpacing(val),
               ),
 
-              // 6. Horizontal Margin / Padding Slider
+              // 8. Horizontal Margin / Padding Slider
               Row(
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
-                  const Text('Поля страницы (отступы)', style: TextStyle(fontWeight: FontWeight.w600, fontSize: 14)),
+                  const Text('Поля страницы (боковые отступы)', style: TextStyle(fontWeight: FontWeight.w600, fontSize: 14)),
                   Text('${settings.horizontalPadding.toInt()} px', style: const TextStyle(fontWeight: FontWeight.bold, color: AppTheme.primaryPinkDark)),
                 ],
               ),
@@ -654,8 +837,21 @@ class ReaderThemeSettingsSheet extends StatelessWidget {
                 onChanged: (val) => reader.setHorizontalPadding(val),
               ),
 
-              // 7. Text Alignment
-              const SizedBox(height: 10),
+              // 9. Syllable Hyphenation Switch
+              SwitchListTile.adaptive(
+                contentPadding: EdgeInsets.zero,
+                activeTrackColor: AppTheme.primaryPinkDark,
+                title: const Text('Переносы слов по слогам', style: TextStyle(fontWeight: FontWeight.w600, fontSize: 14)),
+                subtitle: Text(
+                  'Убирает широкие пробелы при выравнивании по ширине',
+                  style: TextStyle(fontSize: 11.5, color: isDark ? Colors.white60 : Colors.black54),
+                ),
+                value: settings.enableHyphenation,
+                onChanged: (val) => reader.setEnableHyphenation(val),
+              ),
+
+              // 10. Text Alignment
+              const SizedBox(height: 6),
               Row(
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
@@ -663,16 +859,19 @@ class ReaderThemeSettingsSheet extends StatelessWidget {
                   Row(
                     children: [
                       IconButton(
+                        tooltip: 'По левому краю',
                         icon: const Icon(Icons.format_align_left_rounded),
                         color: settings.textAlign == TextAlign.left ? AppTheme.primaryPinkDark : Colors.grey,
                         onPressed: () => reader.setTextAlign(TextAlign.left),
                       ),
                       IconButton(
+                        tooltip: 'По ширине страницы',
                         icon: const Icon(Icons.format_align_justify_rounded),
                         color: settings.textAlign == TextAlign.justify ? AppTheme.primaryPinkDark : Colors.grey,
                         onPressed: () => reader.setTextAlign(TextAlign.justify),
                       ),
                       IconButton(
+                        tooltip: 'По центру',
                         icon: const Icon(Icons.format_align_center_rounded),
                         color: settings.textAlign == TextAlign.center ? AppTheme.primaryPinkDark : Colors.grey,
                         onPressed: () => reader.setTextAlign(TextAlign.center),
@@ -680,6 +879,14 @@ class ReaderThemeSettingsSheet extends StatelessWidget {
                     ],
                   ),
                 ],
+              ),
+              const SizedBox(height: 8),
+              Center(
+                child: TextButton.icon(
+                  icon: const Icon(Icons.restart_alt_rounded, size: 16),
+                  label: const Text('Сбросить настройки текста к стандарту', style: TextStyle(fontSize: 12)),
+                  onPressed: () => reader.resetThemeToDefaults(),
+                ),
               ),
               const SizedBox(height: 16),
             ],

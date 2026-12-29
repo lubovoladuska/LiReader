@@ -1,13 +1,36 @@
 import 'package:flutter/material.dart';
 
 enum ReaderFontFamily {
-  sansSerif('Без засечек (Sans)', 'Segoe UI'),
-  serif('С засечками (Serif)', 'Georgia'),
-  monospace('Код / Моноширинный', 'Consolas');
+  literata('Literata', 'Literata', 'Книжная антиква'),
+  ptSerif('PT Serif', 'PT Serif', 'Русская классика'),
+  merriweather('Merriweather', 'Merriweather', 'Тёплая с засечками'),
+  inter('Inter', 'Inter', 'Чёткий без засечек'),
+  jetBrainsMono('JetBrains Mono', 'JetBrains Mono', 'Моноширинный');
 
   final String label;
   final String fontFamily;
-  const ReaderFontFamily(this.label, this.fontFamily);
+  final String subtitle;
+  const ReaderFontFamily(this.label, this.fontFamily, this.subtitle);
+
+  static ReaderFontFamily fromStoredName(String? raw) {
+    if (raw == null) return ReaderFontFamily.literata;
+    // Backwards-compatible migration from v1.0–v1.3 names
+    if (raw == 'serif') return ReaderFontFamily.literata;
+    if (raw == 'sansSerif') return ReaderFontFamily.inter;
+    if (raw == 'monospace') return ReaderFontFamily.jetBrainsMono;
+    return ReaderFontFamily.values.firstWhere(
+      (e) => e.name == raw,
+      orElse: () => ReaderFontFamily.literata,
+    );
+  }
+}
+
+enum ReaderLayoutMode {
+  scroll('Вертикальный скролл'),
+  paged('Постранично');
+
+  final String label;
+  const ReaderLayoutMode(this.label);
 }
 
 enum ReaderColorPreset {
@@ -36,10 +59,14 @@ enum ReaderBackgroundFit {
 
 class ReaderThemeSettings {
   final ReaderFontFamily fontFamily;
+  final String? customFontFamily;
+  final ReaderLayoutMode layoutMode;
   final double fontSize;
   final double lineHeight;
   final double letterSpacing;
   final double paragraphSpacing;
+  final double firstLineIndent;
+  final bool enableHyphenation;
   final TextAlign textAlign;
   final double horizontalPadding;
   final ReaderColorPreset colorPreset;
@@ -56,13 +83,17 @@ class ReaderThemeSettings {
   final int backgroundRotation; // 0, 90, 180, 270 degrees
 
   const ReaderThemeSettings({
-    this.fontFamily = ReaderFontFamily.serif,
+    this.fontFamily = ReaderFontFamily.literata,
+    this.customFontFamily,
+    this.layoutMode = ReaderLayoutMode.scroll,
     this.fontSize = 18.0,
     this.lineHeight = 1.65,
     this.letterSpacing = 0.2,
-    this.paragraphSpacing = 16.0,
-    this.textAlign = TextAlign.left,
-    this.horizontalPadding = 32.0,
+    this.paragraphSpacing = 14.0,
+    this.firstLineIndent = 20.0,
+    this.enableHyphenation = true,
+    this.textAlign = TextAlign.justify,
+    this.horizontalPadding = 28.0,
     this.colorPreset = ReaderColorPreset.paper,
     this.customBackgroundColor = const Color(0xFFF7F1E5),
     this.customTextColor = const Color(0xFF2E2620),
@@ -75,6 +106,9 @@ class ReaderThemeSettings {
     this.backgroundRotation = 0,
   });
 
+  bool get hasCustomFont => customFontFamily != null && customFontFamily!.isNotEmpty;
+  String get effectiveFontFamily => hasCustomFont ? customFontFamily! : fontFamily.fontFamily;
+
   bool get hasBackgroundImage => backgroundImagePath != null && backgroundImagePath!.isNotEmpty;
 
   Color get activeBackground => isCustomColors ? customBackgroundColor : colorPreset.backgroundColor;
@@ -83,10 +117,14 @@ class ReaderThemeSettings {
   Map<String, dynamic> toMap() {
     return {
       'fontFamily': fontFamily.name,
+      'customFontFamily': customFontFamily,
+      'layoutMode': layoutMode.name,
       'fontSize': fontSize,
       'lineHeight': lineHeight,
       'letterSpacing': letterSpacing,
       'paragraphSpacing': paragraphSpacing,
+      'firstLineIndent': firstLineIndent,
+      'enableHyphenation': enableHyphenation ? 1 : 0,
       'textAlign': textAlign.name,
       'horizontalPadding': horizontalPadding,
       'colorPreset': colorPreset.name,
@@ -104,19 +142,23 @@ class ReaderThemeSettings {
 
   factory ReaderThemeSettings.fromMap(Map<String, dynamic> map) {
     return ReaderThemeSettings(
-      fontFamily: ReaderFontFamily.values.firstWhere(
-        (e) => e.name == map['fontFamily'],
-        orElse: () => ReaderFontFamily.serif,
+      fontFamily: ReaderFontFamily.fromStoredName(map['fontFamily'] as String?),
+      customFontFamily: map['customFontFamily'] as String?,
+      layoutMode: ReaderLayoutMode.values.firstWhere(
+        (e) => e.name == map['layoutMode'],
+        orElse: () => ReaderLayoutMode.scroll,
       ),
       fontSize: (map['fontSize'] as num?)?.toDouble() ?? 18.0,
       lineHeight: (map['lineHeight'] as num?)?.toDouble() ?? 1.65,
       letterSpacing: (map['letterSpacing'] as num?)?.toDouble() ?? 0.2,
-      paragraphSpacing: (map['paragraphSpacing'] as num?)?.toDouble() ?? 16.0,
+      paragraphSpacing: (map['paragraphSpacing'] as num?)?.toDouble() ?? 14.0,
+      firstLineIndent: (map['firstLineIndent'] as num?)?.toDouble() ?? 20.0,
+      enableHyphenation: map['enableHyphenation'] == null ? true : map['enableHyphenation'] == 1,
       textAlign: TextAlign.values.firstWhere(
         (e) => e.name == map['textAlign'],
-        orElse: () => TextAlign.left,
+        orElse: () => TextAlign.justify,
       ),
-      horizontalPadding: (map['horizontalPadding'] as num?)?.toDouble() ?? 32.0,
+      horizontalPadding: (map['horizontalPadding'] as num?)?.toDouble() ?? 28.0,
       colorPreset: ReaderColorPreset.values.firstWhere(
         (e) => e.name == map['colorPreset'],
         orElse: () => ReaderColorPreset.paper,
@@ -142,10 +184,15 @@ class ReaderThemeSettings {
 
   ReaderThemeSettings copyWith({
     ReaderFontFamily? fontFamily,
+    String? customFontFamily,
+    bool clearCustomFont = false,
+    ReaderLayoutMode? layoutMode,
     double? fontSize,
     double? lineHeight,
     double? letterSpacing,
     double? paragraphSpacing,
+    double? firstLineIndent,
+    bool? enableHyphenation,
     TextAlign? textAlign,
     double? horizontalPadding,
     ReaderColorPreset? colorPreset,
@@ -162,10 +209,14 @@ class ReaderThemeSettings {
   }) {
     return ReaderThemeSettings(
       fontFamily: fontFamily ?? this.fontFamily,
+      customFontFamily: clearCustomFont ? null : (customFontFamily ?? this.customFontFamily),
+      layoutMode: layoutMode ?? this.layoutMode,
       fontSize: fontSize ?? this.fontSize,
       lineHeight: lineHeight ?? this.lineHeight,
       letterSpacing: letterSpacing ?? this.letterSpacing,
       paragraphSpacing: paragraphSpacing ?? this.paragraphSpacing,
+      firstLineIndent: firstLineIndent ?? this.firstLineIndent,
+      enableHyphenation: enableHyphenation ?? this.enableHyphenation,
       textAlign: textAlign ?? this.textAlign,
       horizontalPadding: horizontalPadding ?? this.horizontalPadding,
       colorPreset: colorPreset ?? this.colorPreset,
